@@ -1,0 +1,9 @@
+# Blood build cache
+.blood/
+
+# Built binary
+/bloodhound
+
+# Superpowers scratch/state
+.superpowers/
+.superpowers-*

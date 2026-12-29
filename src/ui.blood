@@ -1,0 +1,988 @@
+namespace bloodhound
+
+// ============================================================================
+// Theme-driven batatui widget tree for the bloodhound TUI.
+//   render           -> header (tabs + system summary), active tab body, footer, modal overlay
+//   render_targets   -> cleanup tab: target list, target summary, largest-file table
+//   render_disks     -> disk & fs map tab: mounted filesystems table
+//   render_map       -> directory map entries table + visual space treemap
+//   render_theme     -> built-in theme selection menu
+// Every color comes from `app.theme` (a `Theme` role palette); no ANSI name is
+// hardcoded here, so switching the theme repaints the whole app.
+// ============================================================================
+
+const SPINNER_FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+// ============================================================================
+// Style helpers
+// ============================================================================
+
+fn st_fg(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c } }
+fn st_bold(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, add: batatui.BOLD } }
+fn st_fg_bg(f: batatui.Color, b: batatui.Color) -> batatui.Style { batatui.Style { fg: f, bg: b } }
+fn st_badge(f: batatui.Color, b: batatui.Color) -> batatui.Style {
+    batatui.Style { fg: f, bg: b, add: batatui.BOLD }
+}
+
+/// Block border colour: theme accent when focused, muted otherwise.
+fn focus_border(focused: bool, theme: Theme) -> batatui.Color {
+    if focused { theme.accent } else { theme.muted }
+}
+
+/// Row highlight style (theme highlight background, bold).
+fn highlight_style(theme: Theme) -> batatui.Style {
+    batatui.Style { bg: theme.highlight, add: batatui.BOLD }
+}
+
+/// Table header style (theme title, bold).
+fn header_style(theme: Theme) -> batatui.Style { st_bold(theme.title) }
+
+/// Table highlight symbol "▸ ".
+fn marker() -> batatui.Span { batatui.plain("▸ ") }
+
+/// Usage level color: danger >= 85%, warn >= 70%, ok below.
+fn usage_color(ratio: f64, theme: Theme) -> batatui.Color {
+    if ratio >= 0.85 { theme.danger } else if ratio >= 0.70 { theme.warn } else { theme.ok }
+}
+
+/// The treemap tile palette: theme roles cycled across the ten tile slots.
+fn treemap_colors(theme: Theme) -> [batatui.Color; 10] {
+    [
+        theme.accent, theme.ok, theme.warn, theme.special, theme.muted,
+        theme.accent, theme.ok, theme.warn, theme.special, theme.muted,
+    ]
+}
+
+/// `fsmap.rs::aggregate_disk_totals`: summed used / total bytes across disks.
+fn disk_totals(disks: Vec<DiskInfo>) -> (u64, u64) {
+    let used = 0u64
+    let total = 0u64
+    for d in disks {
+        used = used + d.used
+        total = total + d.total
+    }
+    (used, total)
+}
+
+// ============================================================================
+// Small formatting helpers (match Rust's format! specs)
+// ============================================================================
+
+/// Fixed-width integer text, right-aligned (`format!("{:4}", n)`).
+fn rpad_u64(n: u64, w: u64) -> str {
+    let s: str = ""
+    s.push_u64(n)
+    let out: str = ""
+    for _ in 0..w.saturating_sub(s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// `format!("{:5.1}%", pct)` / `{:4.1}%`.
+fn fmt_pct_fixed(pct: f64, width: u64) -> str {
+    let s: str = ""
+    s.push_f64(pct, 1)
+    let out: str = ""
+    for _ in 0..width.saturating_sub(s.len()) { out.push(" ") }
+    out.push(s)
+    out.push("%")
+    out
+}
+
+/// A one-line styled text for a table cell: batatui's TableCell has no style field.
+fn styled_text(s: str, style: batatui.Style) -> batatui.Text {
+    batatui.Text { lines: [batatui.Line { spans: [batatui.span(s, style)] }] }
+}
+
+/// `format!("{:.1}%")` with trailing "%" and no padding.
+fn fmt_pct_plain(pct: f64) -> str {
+    let s: str = ""
+    s.push_f64(pct, 1)
+    s.push("%")
+    s
+}
+
+// ============================================================================
+// Root render
+// ============================================================================
+
+/// Draw one full frame into `frame.buffer`. `app` is read-only: batatui keeps
+/// selection cursors inside the render calls, so nothing here mutates App.
+pub fn render(mut frame: batatui.Frame, app: App) {
+    let area = frame.buffer.area
+    frame.buffer.paint(area, batatui.Style { bg: app.theme.bg })
+    let root_chunks = batatui.Layout {
+        direction: .Vertical,
+        constraints: [.Length(3), .Min(10), .Length(2)],
+        flex: .Legacy,
+    }.split(area)
+
+    render_header(mut frame, app, root_chunks[0])
+
+    match app.active_tab {
+        .Cleanup => render_cleanup_body(mut frame, app, root_chunks[1]),
+        .DiskMap => render_disk_map_body(mut frame, app, root_chunks[1]),
+    }
+
+    render_footer(mut frame, app, root_chunks[2])
+
+    match app.mode {
+        .Scanning => render_spinner_modal(
+            mut frame,
+            app.spinner_tick,
+            " Scanning Linux Filesystem ",
+            "Walking journal logs, caches, trash, and package directories in parallel...",
+            app.theme,
+        ),
+        .MappingFs => {
+            let msg = "Calculating directory sizes for ${display_path(app.map_target_path, app.home)} in parallel..."
+            render_spinner_modal(mut frame, app.spinner_tick, " Mapping Filesystem Usage ", msg, app.theme)
+        }
+        .Cleaning => render_spinner_modal(
+            mut frame,
+            app.spinner_tick,
+            if app.dry_run { " Simulating Cleanup (Dry-Run) " } else { " Cleaning Selected Targets " },
+            "Processing selected junk locations...",
+            app.theme,
+        ),
+        .ConfirmClean => render_confirm_modal(mut frame, app),
+        .CleanReport => render_report_modal(mut frame, app),
+        .Theme => render_theme_modal(mut frame, app),
+        .Browsing => (),
+    }
+}
+
+// ============================================================================
+// Header: tabs (left) + system summary (right)
+// ============================================================================
+
+fn render_header(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let header_cols = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [batatui.Constraint.Length(34), batatui.Constraint.Min(30)],
+        flex: .Legacy,
+    }.split(area)
+
+    let tab_titles: Vec<batatui.Line> = [
+        batatui.line(" [1] Cleanup "),
+        batatui.line(" [2] Disk & FS Map "),
+    ]
+    let selected_tab: u64 = match app.active_tab {
+        .Cleanup => 0,
+        .DiskMap => 1,
+    }
+
+    let tabs = batatui.Tabs {
+        titles: tab_titles,
+        selected: .Some(selected_tab),
+        divider: batatui.plain("│"),
+        style: st_fg(app.theme.muted),
+        highlight: st_bold(app.theme.accent),
+    }
+    let tabs_block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(app.theme.muted),
+        title: " bloodhound v0.1.0 ",
+        title_style: st_bold(app.theme.title),
+    }
+    tabs_block.render(header_cols[0], mut frame.buffer)
+    tabs.render(tabs_block.inner(header_cols[0]), mut frame.buffer)
+
+    let (disk_used, disk_total) = disk_totals(app.disks)
+    let disk_pct: f64 = if disk_total > 0 {
+        (disk_used.to_f64() / disk_total.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+
+    let summary_line: batatui.Line = match app.active_tab {
+        .Cleanup => {
+            let mode_badge: batatui.Span = if app.dry_run {
+                batatui.span(" DRY-RUN ", st_badge(app.theme.bg, app.theme.warn))
+            } else {
+                batatui.span(" LIVE ", st_badge(app.theme.bg, app.theme.danger))
+            }
+            let selected_text = "${format_bytes(app.selected_bytes())} (${app.selected_count()})"
+            batatui.rich([
+                batatui.plain(" "),
+                mode_badge,
+                batatui.plain(" │ Junk: "),
+                batatui.span(format_bytes(app.total_reclaimable), st_bold(app.theme.ok)),
+                batatui.plain(" │ Selected: "),
+                batatui.span(selected_text, st_bold(app.theme.warn)),
+                batatui.plain(" │ Storage: "),
+                batatui.span(
+                    "${format_bytes(disk_used)} / ${format_bytes(disk_total)} (${fmt_pct_plain(disk_pct)})",
+                    st_fg(app.theme.accent),
+                ),
+            ])
+        }
+        .DiskMap => {
+            let free = disk_total.saturating_sub(disk_used)
+            batatui.rich([
+                batatui.plain(" Disks: "),
+                batatui.span("${app.disks.len()} mounted", st_bold(app.theme.accent)),
+                batatui.plain(" │ Used: "),
+                batatui.span(
+                    "${format_bytes(disk_used)} (${fmt_pct_plain(disk_pct)})",
+                    st_bold(usage_color(disk_pct / 100.0, app.theme)),
+                ),
+                batatui.plain(" │ Free: "),
+                batatui.span(format_bytes(free), st_bold(app.theme.ok)),
+                batatui.plain(" │ Path: "),
+                batatui.span(display_path(app.map_target_path, app.home), st_fg(app.theme.warn)),
+            ])
+        }
+    }
+
+    let summary_block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(app.theme.muted),
+        title: " System Summary ",
+        title_style: st_bold(app.theme.title),
+    }
+    summary_block.render(header_cols[1], mut frame.buffer)
+    batatui.Paragraph {
+        content: batatui.Text { lines: [summary_line] },
+    }.render(summary_block.inner(header_cols[1]), mut frame.buffer)
+}
+
+// ============================================================================
+// TAB 1: CLEANUP VIEW
+// ============================================================================
+
+fn render_cleanup_body(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let columns = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [batatui.Constraint.Percentage(40), batatui.Constraint.Percentage(60)],
+        flex: .Legacy,
+    }.split(area)
+
+    render_targets(mut frame, app, columns[0])
+
+    let right_rows = batatui.Layout {
+        direction: .Vertical,
+        constraints: [batatui.Constraint.Length(9), batatui.Constraint.Min(6)],
+        flex: .Legacy,
+    }.split(columns[1])
+
+    render_target_details(mut frame, app, right_rows[0])
+    render_file_table(mut frame, app, right_rows[1])
+}
+
+/// Cleanup targets list (`render_target_list` in ui.rs).
+pub fn render_targets(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let border_color = focus_border(app.focus == .Targets, app.theme)
+
+    let items: Vec<batatui.Text> = Vec.with_capacity<batatui.Text>(app.targets.len())
+    for i in 0..app.targets.len() {
+        let scanned = app.targets[i]
+        if i >= app.selected.len() { continue }
+        let is_selected = app.selected[i]
+        let checkbox = if is_selected { "[x]" } else { "[ ]" }
+        let check_style = if is_selected { st_bold(app.theme.ok) } else { st_fg(app.theme.muted) }
+        let size_str = format_bytes(scanned.total_bytes)
+        let size_style = if scanned.total_bytes > 100 * 1024 * 1024 {
+            st_bold(app.theme.danger)
+        } else if scanned.total_bytes > 10 * 1024 * 1024 {
+            st_fg(app.theme.warn)
+        } else {
+            st_fg(app.theme.muted)
+        }
+        let spans: Vec<batatui.Span> = [
+            batatui.span(checkbox, check_style),
+            batatui.plain(" "),
+            batatui.span(scanned.target.name, st_fg(app.theme.text)),
+        ]
+        if scanned.target.requires_root {
+            spans.push(batatui.span(" [root]", st_fg(app.theme.special)))
+        }
+        spans.push(batatui.plain("  "))
+        spans.push(batatui.span(size_str, size_style))
+        items.push(batatui.Text { lines: [batatui.rich(move spans)] })
+    }
+
+    let block = batatui.Block {
+        borders: batatui.ALL, border_style: st_fg(border_color), title: " Cleanup Targets (Space to toggle) ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+    let state = batatui.Selection { selected: app.target_state.selected }
+    batatui.List {
+        items,
+        highlight: highlight_style(app.theme),
+        symbol: marker(),
+    }.render(inner, mut frame.buffer, mut state)
+}
+
+fn render_target_details(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(app.theme.muted),
+        title: " Target Summary ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+
+    match app.current_target() {
+        .None => {
+            batatui.Paragraph {
+                content: batatui.text("No cleanable targets detected on this system."),
+                style: st_fg(app.theme.muted),
+            }.render(inner, mut frame.buffer)
+        }
+        .Some(scanned) => {
+            render_target_details_body(mut frame, app, scanned, inner)
+        }
+    }
+}
+
+fn render_target_details_body(mut frame: batatui.Frame, app: App, scanned: ScannedTarget, inner: batatui.Rect) {
+    let detail_chunks = batatui.Layout {
+        direction: .Vertical,
+        constraints: [batatui.Constraint.Min(4), batatui.Constraint.Length(1)],
+        flex: .Legacy,
+    }.split(inner)
+
+    let paths_str = ""
+    for i in 0..scanned.target.paths.len() {
+        if i > 0 { paths_str.push(", ") }
+        paths_str.push(display_path(scanned.target.paths[i], app.home))
+    }
+
+    let lines: Vec<batatui.Line> = [
+        batatui.rich([
+            batatui.span("Category: ", st_fg(app.theme.accent)),
+            batatui.plain(scanned.target.category),
+            batatui.plain("   │   "),
+            batatui.span("Method: ", st_fg(app.theme.accent)),
+            batatui.plain(scanned.target.method.label()),
+        ]),
+        batatui.rich([
+            batatui.span("Paths:    ", st_fg(app.theme.accent)),
+            batatui.plain(paths_str),
+        ]),
+        batatui.rich([
+            batatui.span("Files:    ", st_fg(app.theme.accent)),
+            batatui.plain("${scanned.file_count} files (${format_bytes(scanned.total_bytes)})"),
+        ]),
+        batatui.Line { spans: [batatui.span(scanned.target.description, st_fg(app.theme.muted))] },
+    ]
+
+    if scanned.permission_errors > 0 {
+        lines.push(batatui.Line { spans: [batatui.span(
+            "Note: ${scanned.permission_errors} entries skipped due to permissions (run with sudo for full scan).",
+            st_fg(app.theme.warn),
+        )] })
+    }
+
+    batatui.Paragraph {
+        content: batatui.Text { lines },
+        wrap: true,
+        trim: true,
+    }.render(detail_chunks[0], mut frame.buffer)
+
+    let ratio: f64 = if app.total_reclaimable > 0 {
+        std.f64.clamp(
+            scanned.total_bytes.to_f64() / app.total_reclaimable.to_f64(), 0.0, 1.0,
+        )
+    } else {
+        0.0
+    }
+
+    batatui.Gauge {
+        ratio,
+        gauge_style: st_fg_bg(app.theme.accent, app.theme.panel),
+        label: .Some(batatui.plain("${fmt_pct_plain(ratio * 100.0)} of total junk")),
+    }.render(detail_chunks[1], mut frame.buffer)
+}
+
+fn render_file_table(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let border_color = focus_border(app.focus == .Files, app.theme)
+
+    let rows: Vec<batatui.Row> = []
+    if app.current_target() is .Some(scanned) {
+        for entry in scanned.largest_files {
+            rows.push(batatui.Row {
+                cells: [
+                    batatui.TableCell { content: styled_text(format_bytes(entry.size), st_fg(app.theme.warn)) },
+                    batatui.TableCell { content: batatui.text(display_path(entry.path, app.home)) },
+                ],
+            })
+        }
+    }
+
+    let header = batatui.Row {
+        cells: [
+            batatui.TableCell { content: styled_text("Size", header_style(app.theme)) }
+            batatui.TableCell { content: styled_text("File Path", header_style(app.theme)) }
+        ],
+        style: header_style(app.theme),
+        bottom: 1,
+    }
+
+    let block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(border_color),
+        title: " Largest Cleanable Files (Top 50) ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+
+    let table = batatui.Table {
+        rows,
+        widths: [batatui.Constraint.Length(12), batatui.Constraint.Min(20)],
+        header: .Some(header),
+        row_highlight: highlight_style(app.theme),
+        symbol: marker(),
+    }
+    let state = batatui.Selection { selected: app.file_state.selected }
+    table.render(inner, mut frame.buffer, mut state)
+}
+
+// ============================================================================
+// TAB 2: DISK SPACE & FILESYSTEM MAP VIEW
+// ============================================================================
+
+fn render_disk_map_body(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let disk_height: u64 = std.num.clamp(app.disks.len() + 4, 6, 10)
+    let rows = batatui.Layout {
+        direction: .Vertical,
+        constraints: [batatui.Constraint.Length(disk_height), batatui.Constraint.Min(10)],
+        flex: .Legacy,
+    }.split(area)
+
+    render_disks(mut frame, app, rows[0])
+
+    let bottom_cols = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [batatui.Constraint.Percentage(52), batatui.Constraint.Percentage(48)],
+        flex: .Legacy,
+    }.split(rows[1])
+
+    render_map(mut frame, app, bottom_cols[0])
+    render_treemap(mut frame, app, bottom_cols[1])
+}
+
+/// Mounted filesystems table (`render_disks_table` in ui.rs).
+pub fn render_disks(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let border_color = focus_border(app.map_focus == .Disks, app.theme)
+
+    let rows: Vec<batatui.Row> = []
+    for disk in app.disks {
+        let ratio = disk_usage_ratio(disk)
+        let pct = ratio * 100.0
+        let color = usage_color(ratio, app.theme)
+        let bar = "${usage_bar(disk.used, disk.total, 14)} ${fmt_pct_fixed(pct, 5)}"
+        let inode_pct = fmt_pct_fixed(inode_ratio(disk) * 100.0, 4)
+        rows.push(batatui.Row {
+            cells: [
+                batatui.TableCell { content: styled_text(disk.mount, st_bold(app.theme.text)) }
+                batatui.TableCell { content: styled_text(disk.device, st_fg(app.theme.muted)) }
+                batatui.TableCell { content: styled_text(disk.fs_type, st_fg(app.theme.accent)) }
+                batatui.TableCell { content: styled_text(format_bytes(disk.used), st_fg(color)) }
+                batatui.TableCell { content: styled_text(format_bytes(disk.avail), st_fg(app.theme.ok)) }
+                batatui.TableCell { content: styled_text(format_bytes(disk.total), batatui.Style {}) }
+                batatui.TableCell { content: styled_text(bar, st_fg(color)) }
+                batatui.TableCell { content: styled_text(inode_pct, st_fg(app.theme.muted)) }
+            ],
+        })
+    }
+
+    let header = batatui.Row {
+        cells: [
+            hcell("Mount", app.theme), hcell("Device", app.theme), hcell("FS", app.theme), hcell("Used", app.theme),
+            hcell("Avail", app.theme), hcell("Total", app.theme), hcell("Usage", app.theme), hcell("Inodes", app.theme),
+        ],
+        style: header_style(app.theme),
+    }
+
+    let block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(border_color),
+        title: " Mounted Filesystems (Enter to map mount) ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+
+    let table = batatui.Table {
+        rows,
+        widths: [
+            batatui.Constraint.Min(12), batatui.Constraint.Min(14), batatui.Constraint.Length(8), batatui.Constraint.Length(10),
+            batatui.Constraint.Length(10), batatui.Constraint.Length(10), batatui.Constraint.Length(22), batatui.Constraint.Length(7),
+        ],
+        header: .Some(header),
+        row_highlight: highlight_style(app.theme),
+        symbol: marker(),
+    }
+    let state = batatui.Selection { selected: app.disk_state.selected }
+    table.render(inner, mut frame.buffer, mut state)
+}
+
+fn hcell(s: str, theme: Theme) -> batatui.TableCell {
+    batatui.TableCell { content: styled_text(s, header_style(theme)) }
+}
+
+/// `DiskInfo.disk_usage_ratio()`: used / total clamped to 0..1.
+fn disk_usage_ratio(d: DiskInfo) -> f64 {
+    if d.total > 0 { std.f64.clamp(d.used.to_f64() / d.total.to_f64(), 0.0, 1.0) } else { 0.0 }
+}
+
+/// `DiskInfo.inode_ratio()`: used / total inodes clamped to 0..1 (0 when the
+/// filesystem reports no inodes, matching `fsmap.rs`).
+fn inode_ratio(d: DiskInfo) -> f64 {
+    if d.total_inodes > 0 {
+        std.f64.clamp(d.used_inodes.to_f64() / d.total_inodes.to_f64(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Directory map entries table (`render_fs_map_entries` in ui.rs).
+pub fn render_map(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let border_color = focus_border(app.map_focus == .Entries, app.theme)
+
+    let title = match app.fs_map {
+        .Some(map) => " Directory Map: ${display_path(app.map_target_path, app.home)} (${format_bytes(map.total_bytes)}) ",
+        .None => " Directory Map: ${display_path(app.map_target_path, app.home)} ",
+    }
+
+    let rows: Vec<batatui.Row> = []
+    if app.fs_map is .Some(map) {
+        let total: f64 = std.num.max(map.total_bytes, 1).to_f64()
+        let palette = treemap_colors(app.theme)
+        for idx in 0..map.entries.len() {
+            let entry = map.entries[idx]
+            let ratio = std.f64.clamp(entry.size.to_f64() / total, 0.0, 1.0)
+            let pct = fmt_pct_fixed(ratio * 100.0, 5)
+            let bar = usage_bar(entry.size, map.total_bytes, 10)
+            let bar_color = palette[idx % palette.len()]
+            let label = if entry.is_dir { "${entry.name}/" } else { entry.name.clone() }
+            let name_style = if entry.is_dir { st_bold(app.theme.text) } else { st_fg(app.theme.muted) }
+            rows.push(batatui.Row {
+                cells: [
+                    batatui.TableCell { content: styled_text(format_bytes(entry.size), st_fg(app.theme.warn)) },
+                    batatui.TableCell { content: styled_text(pct, st_fg(app.theme.muted)) }
+                    batatui.TableCell { content: styled_text(bar, st_fg(bar_color)) }
+                    batatui.TableCell { content: styled_text(label, name_style) }
+                ],
+            })
+        }
+    }
+
+    let header = batatui.Row {
+        cells: [hcell("Size", app.theme), hcell("Share", app.theme), hcell("Distribution", app.theme), hcell("Entry", app.theme)],
+        style: header_style(app.theme),
+    }
+
+    let block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(border_color),
+        title,
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+
+    let table = batatui.Table {
+        rows,
+        widths: [batatui.Constraint.Length(11), batatui.Constraint.Length(7), batatui.Constraint.Length(11), batatui.Constraint.Min(16)],
+        header: .Some(header),
+        row_highlight: highlight_style(app.theme),
+        symbol: marker(),
+    }
+    let state = batatui.Selection { selected: app.map_entry_state.selected }
+    table.render(inner, mut frame.buffer, mut state)
+}
+
+fn render_treemap(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let block = batatui.Block {
+        borders: batatui.ALL,
+        border_style: st_fg(app.theme.muted),
+        title: " Visual Space Treemap ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+
+    if app.fs_map is .None {
+        batatui.Paragraph {
+            content: batatui.text("Mapping directory..."),
+            alignment: .Center,
+            style: st_fg(app.theme.muted),
+        }.render(inner, mut frame.buffer)
+        return
+    }
+    let map = app.fs_map ?? FsMapView { entries: Vec.new<MapEntry>(), total_bytes: 0, total_files: 0, elapsed_ms: 0, permission_errors: 0, root: "" }
+
+    if map.entries.is_empty() || map.total_bytes == 0 || inner.w < 6 || inner.h < 3 {
+        batatui.Paragraph {
+            content: batatui.text("Empty directory or no readable entries."),
+            alignment: .Center,
+            style: st_fg(app.theme.muted),
+        }.render(inner, mut frame.buffer)
+        return
+    }
+
+    // Top 16 non-zero entries so tiles stay legible in terminal cells.
+    let top: Vec<u64> = []
+    for idx in 0..map.entries.len() {
+        if top.len() >= 16 { break }
+        if map.entries[idx].size > 0 { top.push(idx) }
+    }
+    if top.is_empty() { return }
+
+    let tiles: Vec<TreemapTile> = []
+    layout_treemap(top, map, inner, mut tiles)
+
+    let selected_idx: Option<u64> = if app.map_focus == .Entries { app.map_entry_state.selected } else { .None }
+    let total: f64 = std.num.max(map.total_bytes, 1).to_f64()
+    let palette = treemap_colors(app.theme)
+    for tile in tiles {
+        let r = tile.area
+        if r.w < 4 || r.h < 2 { continue }
+        let is_selected = selected_idx is .Some(sel) && sel == tile.index
+        let color = palette[tile.index % palette.len()]
+        let border_style = if is_selected { st_bold(app.theme.text) } else { st_fg(color) }
+        let entry = map.entries[tile.index]
+        let pct = (entry.size.to_f64() / total) * 100.0
+        let name = if entry.is_dir { "${entry.name}/" } else { entry.name.clone() }
+
+        let content = if r.h >= 4 {
+            batatui.Text { lines: [
+                batatui.Line { spans: [batatui.span(
+                    name,
+                    batatui.Style { fg: if is_selected { app.theme.text } else { color }, add: batatui.BOLD },
+                )] },
+                batatui.Line { spans: [batatui.span(
+                    "${format_bytes(entry.size)} (${fmt_pct_plain(pct)})", st_fg(app.theme.muted),
+                )] },
+            ] }
+        } else {
+            batatui.Text { lines: [
+                batatui.Line { spans: [batatui.span("${name} ${format_bytes(entry.size)}", st_fg(color))] },
+            ] }
+        }
+
+        // Tile block + wrapped paragraph (Paragraph has no block field in batatui).
+        let tile_block = batatui.Block { borders: batatui.ALL, border_style }
+        let tile_inner = tile_block.inner(r)
+        tile_block.render(r, mut frame.buffer)
+        batatui.Paragraph { content, wrap: true, trim: true }.render(tile_inner, mut frame.buffer)
+    }
+}
+
+priv struct TreemapTile { area: batatui.Rect, index: u64 }
+
+/// Recursively partitions `area` into balanced proportional rectangles (binary treemap),
+/// ported from `layout_treemap` in ui.rs. `items` holds indices into `map.entries`.
+fn layout_treemap(items: Vec<u64>, map: FsMapView, area: batatui.Rect, mut out: Vec<TreemapTile>) {
+    if items.is_empty() || area.w == 0 || area.h == 0 { return }
+    if items.len() == 1 {
+        out.push(TreemapTile { area, index: items[0] })
+        return
+    }
+
+    let total: u64 = 0
+    for idx in items { total += map.entries[idx].size }
+    if total == 0 { return }
+
+    // Split point closest to half of total size for well-proportioned rectangles.
+    let half = total / 2
+    let acc: u64 = 0
+    let split_idx: u64 = 1
+    for i in 0..items.len() {
+        acc = acc.saturating_add(map.entries[items[i]].size)
+        if acc >= half {
+            split_idx = std.num.min(i + 1, items.len() - 1)
+            break
+        }
+    }
+
+    let left_sum: u64 = 0
+    for i in 0..split_idx { left_sum += map.entries[items[i]].size }
+    let ratio: f64 = std.f64.clamp(left_sum.to_f64() / total.to_f64(), 0.05, 0.95)
+
+    // Terminal cells are roughly 2x taller than wide.
+    let split_horizontally = area.w.to_f64() >= area.h.to_f64() * 2.0
+
+    if split_horizontally {
+        let max_left = std.num.max(area.w.saturating_sub(1), 1)
+        let left_w: u64 = std.num.clamp(std.f64.round(area.w.to_f64() * ratio).to_u64(), 1, max_left)
+        let right_w = area.w.saturating_sub(left_w)
+        let left_rect = batatui.rect(area.x, area.y, left_w, area.h)
+        let right_rect = batatui.rect(area.x + left_w, area.y, right_w, area.h)
+        layout_treemap(items.slice(0, split_idx), map, left_rect, mut out)
+        layout_treemap(items.slice(split_idx, items.len()), map, right_rect, mut out)
+    } else {
+        let max_top = std.num.max(area.h.saturating_sub(1), 1)
+        let top_h: u64 = std.num.clamp(std.f64.round(area.h.to_f64() * ratio).to_u64(), 1, max_top)
+        let bot_h = area.h.saturating_sub(top_h)
+        let top_rect = batatui.rect(area.x, area.y, area.w, top_h)
+        let bot_rect = batatui.rect(area.x, area.y + top_h, area.w, bot_h)
+        layout_treemap(items.slice(0, split_idx), map, top_rect, mut out)
+        layout_treemap(items.slice(split_idx, items.len()), map, bot_rect, mut out)
+    }
+}
+
+// ============================================================================
+// FOOTER: status line + context-aware keybinding help
+// ============================================================================
+
+fn render_footer(mut frame: batatui.Frame, app: App, area: batatui.Rect) {
+    let chunks = batatui.Layout {
+        direction: .Vertical,
+        constraints: [batatui.Constraint.Length(1), batatui.Constraint.Length(1)],
+        flex: .Legacy,
+    }.split(area)
+
+    let status = batatui.rich([
+        batatui.span(" Status: ", st_fg(app.theme.accent)),
+        batatui.plain(app.status_message),
+    ])
+    batatui.Paragraph { content: batatui.Text { lines: [status] } }.render(chunks[0], mut frame.buffer)
+
+    let keys: batatui.Line = match app.active_tab {
+        .Cleanup => batatui.rich([
+            key_hint(" [1/2]", app.theme.accent), batatui.plain(" Tabs  "),
+            key_hint("[↑/↓ j/k]", app.theme.warn), batatui.plain(" Nav  "),
+            key_hint("[Tab]", app.theme.warn), batatui.plain(" Pane  "),
+            key_hint("[Space]", app.theme.warn), batatui.plain(" Toggle  "),
+            key_hint("[a]", app.theme.warn), batatui.plain(" All  "),
+            key_hint("[d]", app.theme.warn), batatui.plain(" Dry-Run  "),
+            key_hint("[c]", app.theme.ok), batatui.plain(" Clean  "),
+            key_hint("[r]", app.theme.accent), batatui.plain(" Rescan  "),
+            key_hint("[t]", app.theme.special), batatui.plain(" Themes  "),
+            key_hint("[q]", app.theme.danger), batatui.plain(" Quit"),
+        ]),
+        .DiskMap => batatui.rich([
+            key_hint(" [1/2]", app.theme.accent), batatui.plain(" Tabs  "),
+            key_hint("[↑/↓ j/k]", app.theme.warn), batatui.plain(" Nav  "),
+            key_hint("[Tab]", app.theme.warn), batatui.plain(" Disks/Dirs  "),
+            key_hint("[Enter/→]", app.theme.ok), batatui.plain(" Open  "),
+            key_hint("[Bksp/←]", app.theme.warn), batatui.plain(" Up  "),
+            key_hint("[H]", app.theme.accent), batatui.plain(" Home  "),
+            key_hint("[r]", app.theme.accent), batatui.plain(" Refresh  "),
+            key_hint("[t]", app.theme.special), batatui.plain(" Themes  "),
+            key_hint("[q]", app.theme.danger), batatui.plain(" Quit"),
+        ]),
+    }
+    batatui.Paragraph { content: batatui.Text { lines: [keys] } }.render(chunks[1], mut frame.buffer)
+}
+
+fn key_hint(s: str, c: batatui.Color) -> batatui.Span { batatui.span(s, st_fg(c)) }
+
+// ============================================================================
+// MODALS
+// ============================================================================
+
+fn render_spinner_modal(
+    mut frame: batatui.Frame,
+    tick: u64,
+    title: str,
+    msg: str,
+    theme: Theme,
+) {
+    let area = centered_rect(58, 22, frame.buffer.area)
+    frame.buffer.clear(area)
+
+    let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+    let text = batatui.Text { lines: [
+        batatui.line(""),
+        batatui.rich([
+            batatui.span(" ${spinner} ", st_bold(theme.accent)),
+            batatui.span(msg, st_fg(theme.text)),
+        ]),
+    ] }
+
+    let block = batatui.Block { borders: batatui.ALL, border_style: st_fg(theme.accent), title: title.clone(), title_style: st_bold(theme.title) }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+    batatui.Paragraph { content: text, alignment: .Center, wrap: true, trim: true }.render(inner, mut frame.buffer)
+}
+
+fn render_confirm_modal(mut frame: batatui.Frame, app: App) {
+    let area = centered_rect(60, 45, frame.buffer.area)
+    frame.buffer.clear(area)
+
+    let heading: str = ""
+    let heading_color: batatui.Color = app.theme.danger
+    if app.dry_run {
+        heading = "Dry-Run Mode: No files will be deleted."
+        heading_color = app.theme.warn
+    } else {
+        heading = "WARNING: Selected files will be permanently deleted!"
+        heading_color = app.theme.danger
+    }
+    let lines: Vec<batatui.Line> = [
+        batatui.Line { spans: [batatui.span(heading, st_bold(heading_color))] },
+        batatui.line(""),
+    ]
+
+    for i in 0..app.targets.len() {
+        if i < app.selected.len() && app.selected[i] {
+            let scanned = app.targets[i]
+            lines.push(batatui.rich([
+                batatui.plain("  • "),
+                batatui.span(scanned.target.name, st_fg(app.theme.text)),
+                batatui.plain(" — "),
+                batatui.span(format_bytes(scanned.total_bytes), st_fg(app.theme.warn)),
+            ]))
+        }
+    }
+
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([
+        batatui.plain("Total estimated savings: "),
+        batatui.span(format_bytes(app.selected_bytes()), st_bold(app.theme.ok)),
+    ]))
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([
+        batatui.span("[y] Confirm", st_bold(app.theme.ok)),
+        batatui.plain("    "),
+        batatui.span("[n / Esc] Cancel", st_bold(app.theme.danger)),
+    ]))
+
+    let block = batatui.Block {
+        borders: batatui.ALL, border_style: st_fg(app.theme.warn), title: " Confirm Cleanup ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+    batatui.Paragraph {
+        content: batatui.Text { lines },
+        wrap: true,
+        trim: true,
+    }.render(inner, mut frame.buffer)
+}
+
+fn render_report_modal(mut frame: batatui.Frame, app: App) {
+    let area = centered_rect(66, 55, frame.buffer.area)
+    frame.buffer.clear(area)
+
+    let lines: Vec<batatui.Line> = []
+    if app.clean_summary is .Some(summary) {
+        let heading = if summary.dry_run { "Dry-Run Cleanup Simulation Complete" } else { "Cleanup Complete" }
+        lines.push(batatui.Line { spans: [batatui.span(heading, st_bold(app.theme.ok))] })
+        lines.push(batatui.line(
+            "Total freed: ${format_bytes(summary.total_freed_bytes)} across ${summary.total_removed_items} items",
+        ))
+        lines.push(batatui.line(""))
+
+        for res in summary.results {
+            let err_note = if res.errors.is_empty() { "" } else { " (${res.errors.len()} errors)" }
+            lines.push(batatui.rich([
+                batatui.plain("  • "),
+                batatui.span(res.name, st_fg(app.theme.text)),
+                batatui.plain(": ${format_bytes(res.freed_bytes)} freed"),
+                batatui.span(err_note, st_fg(app.theme.danger)),
+            ]))
+            let n_errs = std.num.min(2, res.errors.len())
+            for i in 0..n_errs {
+                lines.push(batatui.Line {
+                    spans: [batatui.span("      ↳ ${res.errors[i]}", st_fg(app.theme.muted))],
+                })
+            }
+        }
+    }
+
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([
+        batatui.span("[r] Rescan", st_bold(app.theme.accent)),
+        batatui.plain("    "),
+        batatui.span("[Enter / Esc] Close", st_bold(app.theme.warn)),
+    ]))
+
+    let block = batatui.Block {
+        borders: batatui.ALL, border_style: st_fg(app.theme.ok), title: " Cleanup Report ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+    batatui.Paragraph {
+        content: batatui.Text { lines },
+        wrap: true,
+        trim: true,
+    }.render(inner, mut frame.buffer)
+}
+
+/// The built-in theme selection menu: lists every built-in theme, marks the
+/// active one, highlights the row under the cursor. Enter applies (and the
+/// TUI loop persists the choice); Esc cancels.
+fn render_theme_modal(mut frame: batatui.Frame, app: App) {
+    let area = centered_rect(52, 46, frame.buffer.area)
+    frame.buffer.clear(area)
+
+    let themes = builtin_themes()
+    let lines: Vec<batatui.Line> = [
+        batatui.Line { spans: [batatui.span("Built-in Themes", st_bold(app.theme.title))] },
+        batatui.line(""),
+    ]
+
+    for i in 0..themes.len() {
+        let theme = themes[i]
+        let is_active = theme.name == app.theme.name
+        let is_cursor = i == app.theme_selected
+        let marker = if is_cursor { "▸ " } else { "  " }
+        let name_style = if is_cursor { st_bold(app.theme.accent) } else { st_fg(app.theme.text) }
+        let active_note = if is_active { "  (active)" } else { "" }
+        lines.push(batatui.rich([
+            batatui.span(marker, st_fg(app.theme.accent)),
+            batatui.span(theme.name, name_style),
+            batatui.span(active_note, st_fg(app.theme.muted)),
+        ]))
+    }
+
+    lines.push(batatui.line(""))
+    lines.push(batatui.rich([
+        batatui.span("[↑/↓] Select", st_bold(app.theme.warn)),
+        batatui.plain("    "),
+        batatui.span("[Enter] Apply", st_bold(app.theme.ok)),
+        batatui.plain("    "),
+        batatui.span("[Esc] Cancel", st_bold(app.theme.danger)),
+    ]))
+    lines.push(batatui.line(""))
+    let saved_to = if app.config_path.len() > 0u64 { app.config_path.clone() } else { "the config file (no $$HOME set)".clone() }
+    lines.push(batatui.Line { spans: [batatui.span("Choice is saved to ${saved_to}", st_fg(app.theme.muted))] })
+
+    let block = batatui.Block {
+        borders: batatui.ALL, border_style: st_fg(app.theme.accent), title: " Theme ",
+        title_style: st_bold(app.theme.title),
+    }
+    let inner = block.inner(area)
+    block.render(area, mut frame.buffer)
+    batatui.Paragraph {
+        content: batatui.Text { lines },
+        wrap: true,
+        trim: true,
+    }.render(inner, mut frame.buffer)
+}
+
+/// `centered_rect(percent_x, percent_y, r)` from ui.rs: a percentage box
+/// centred in r via the same 3-way vertical/horizontal Layout splits.
+fn centered_rect(percent_x: u64, percent_y: u64, r: batatui.Rect) -> batatui.Rect {
+    let vertical = batatui.Layout {
+        direction: .Vertical,
+        constraints: [
+            batatui.Constraint.Percentage((100 - percent_y) / 2),
+            batatui.Constraint.Percentage(percent_y),
+            batatui.Constraint.Percentage((100 - percent_y) / 2),
+        ],
+        flex: .Legacy,
+    }.split(r)
+
+    let horizontal = batatui.Layout {
+        direction: .Horizontal,
+        constraints: [
+            batatui.Constraint.Percentage((100 - percent_x) / 2),
+            batatui.Constraint.Percentage(percent_x),
+            batatui.Constraint.Percentage((100 - percent_x) / 2),
+        ],
+        flex: .Legacy,
+    }.split(vertical[1])
+    horizontal[1]
+}

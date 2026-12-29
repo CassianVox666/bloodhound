@@ -1,0 +1,115 @@
+namespace bloodhound
+
+test "builtin themes list the five palettes in order" {
+    let themes = builtin_themes()
+    assert themes.len() == 5u64
+    assert themes[0].name == "Kanagawa"
+    assert themes[1].name == "Tokyonight"
+    assert themes[2].name == "Nord"
+    assert themes[3].name == "Nothing-Dark"
+    assert themes[4].name == "Retro Terminal"
+}
+
+test "theme lookup is case-insensitive and rejects unknown names" {
+    let nord = theme_by_name("nord")
+    if nord is .Some(t) {
+        assert t.name == "Nord"
+    } else {
+        assert false
+    }
+    let exact = theme_by_name("Retro Terminal")
+    assert exact.is_some()
+    assert theme_by_name("No Delta").is_none()
+    assert theme_by_name("").is_none()
+}
+
+test "theme json round-trips the persisted key" {
+    let encoded = theme_json("Nord")
+    assert encoded.contains("\"theme\"")
+    assert encoded.contains("Nord")
+    let parsed = parse_theme_json(encoded)
+    if parsed is .Some(name) {
+        assert name == "Nord"
+    } else {
+        assert false
+    }
+    assert parse_theme_json("{}").is_none()
+    assert parse_theme_json("not json").is_none()
+    assert parse_theme_json("{\"theme\": 42}").is_none()
+}
+
+test "default theme is Kanagawa" {
+    assert default_theme().name == "Kanagawa"
+}
+
+test "load_theme_path reads the persisted theme" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        std.sys.Fs.make_dir_all("/home/alice/.config/bloodhound")?
+        std.sys.write_text("/home/alice/.config/bloodhound/config.toml", "{\"theme\": \"Nord\"}")?
+        let theme = load_theme_path()
+        assert theme.name == "Nord"
+    }
+}
+
+test "load_theme_path prefers XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        std.sys.Env.TestControl.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Fs.make_dir_all("/xdg/bloodhound")?
+        std.sys.write_text("/xdg/bloodhound/config.toml", "{\"theme\": \"Tokyonight\"}")?
+        let theme = load_theme_path()
+        assert theme.name == "Tokyonight"
+    }
+}
+
+test "missing or broken config falls back to the default theme" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        std.sys.Fs.make_dir_all("/home/alice/.config/bloodhound")?
+        // No config file at all.
+        assert load_theme_path().name == "Kanagawa"
+        // Garbage content.
+        std.sys.write_text("/home/alice/.config/bloodhound/config.toml", "not json at all")?
+        assert load_theme_path().name == "Kanagawa"
+        // Unknown theme name.
+        std.sys.write_text("/home/alice/.config/bloodhound/config.toml", "{\"theme\": \"Nope\"}")?
+        assert load_theme_path().name == "Kanagawa"
+    }
+}
+
+test "load_theme_path with no HOME still works" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // No HOME, no XDG_CONFIG_HOME: config path resolves to "" and we fall back.
+        assert load_theme_path().name == "Kanagawa"
+    }
+}
+
+test "save_theme_path writes the single key and creates the directory" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let ok = save_theme_path("Tokyonight")
+        assert ok
+        let text = std.sys.Fs.read_text("/home/alice/.config/bloodhound/config.toml")?
+        assert text.contains("\"theme\"")
+        assert text.contains("Tokyonight")
+        // Exactly one key: no stray fields.
+        assert !text.contains("name")
+        assert !text.contains("bg")
+    }
+}
+
+test "config_path resolves HOME and XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        assert config_path() == "/home/alice/.config/bloodhound/config.toml"
+        std.sys.Env.TestControl.set("XDG_CONFIG_HOME", "/xdg")
+        assert config_path() == "/xdg/bloodhound/config.toml"
+    }
+}
+
+test "config_path is empty without HOME" {
+    provide { std.sys.Env.Test } {
+        assert config_path() == ""
+    }
+}

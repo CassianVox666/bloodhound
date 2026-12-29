@@ -1,0 +1,140 @@
+namespace bloodhound
+
+fn fsmap_make_tree(td: std.r#test.TempDir) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = std.r#test.TempDir.path(td)
+    std.sys.Fs.make_dir_all("$root/big")?
+    std.sys.Fs.make_dir_all("$root/small/inner")?
+    std.sys.Fs.make_dir_all("$root/empty")?
+    // small = 3 + 2 = 5 bytes across two files; big = 10 + 1 bytes across two files.
+    std.sys.write_text("$root/big/x.bin", "0123456789")?
+    std.sys.write_text("$root/big/y.bin", "z")?
+    std.sys.write_text("$root/small/a.txt", "abc")?
+    std.sys.write_text("$root/small/inner/b.txt", "de")?
+    std.sys.write_text("$root/top.txt", "0123456")?
+}
+
+test "map_directory sorts top-level entries by size descending and totals match" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodhound_fsmap")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        fsmap_make_tree(td)?
+        let result = map_directory(root)
+        assert result.entries.len() == 4u64
+        // big (11) > top.txt (7) > small (5) > empty (0)
+        assert result.entries[0].name == "big"
+        assert result.entries[0].size == 11u64
+        assert result.entries[0].is_dir
+        assert result.entries[0].file_count == 2u64
+        assert result.entries[0].depth == 0u64
+        assert result.entries[1].name == "top.txt"
+        assert result.entries[1].size == 7u64
+        assert !result.entries[1].is_dir
+        assert result.entries[1].file_count == 1u64
+        assert result.entries[2].name == "small"
+        assert result.entries[2].size == 5u64
+        assert result.entries[2].is_dir
+        assert result.entries[2].file_count == 2u64
+        assert result.entries[3].name == "empty"
+        assert result.entries[3].size == 0u64
+        assert result.entries[3].is_dir
+        assert result.entries[3].file_count == 0u64
+        assert result.total == 23u64
+        assert result.total_files == 5u64
+        assert result.permission_errors == 0u64
+    }
+}
+
+test "map_directory entry paths and nested subdir totals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodhound_fsmap")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        fsmap_make_tree(td)?
+        let result = map_directory(root)
+        let saw_small: bool = false
+        for i in 0..result.entries.len() {
+            let e = result.entries[i]
+            if e.name == "small" {
+                assert e.path == "$root/small"
+                assert e.size == 5u64
+                saw_small = true
+            }
+            if e.name == "big" {
+                assert e.path == "$root/big"
+            }
+        }
+        assert saw_small
+    }
+}
+
+test "map_directory on a missing path reports one permission error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodhound_fsmap")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        let missing = "$root/does-not-exist"
+        let result = map_directory(missing)
+        assert result.entries.len() == 0u64
+        assert result.total == 0u64
+        assert result.total_files == 0u64
+        assert result.permission_errors == 1u64
+    }
+}
+
+test "map_directory counts a symlink as a single non-directory entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodhound_fsmap")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/real.bin", "0123456789")?
+        let linked = try { std.sys.Fs.symlink("$root/real.bin", "$root/link.bin")?; true } catch { std.sys.IoError { .. } => false }
+        if linked {
+            let result = map_directory(root)
+            // symlink counts as one non-directory entry of its own inode length.
+            assert result.entries.len() == 2u64
+            assert result.total >= 10u64
+            let saw_link: bool = false
+            let saw_real: bool = false
+            for i in 0..result.entries.len() {
+                if result.entries[i].name == "link.bin" {
+                    assert !result.entries[i].is_dir
+                    assert result.entries[i].file_count == 1u64
+                    saw_link = true
+                }
+                if result.entries[i].name == "real.bin" {
+                    assert result.entries[i].size == 10u64
+                    saw_real = true
+                }
+            }
+            assert saw_link && saw_real
+        }
+    }
+}
+
+test "map_directory drops non-regular files such as FIFOs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodhound_fsmap")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/real.bin", "0123456789")?
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, "$root/pipe.fifo")
+        let made = try {
+            let out = std.sys.Process.run_status(cmd)?
+            match out.status {
+                .Code { code } => code == 0u8,
+                _ => false,
+            }
+        } catch { std.sys.IoError { .. } => false }
+        if made {
+            let result = map_directory(root)
+            // The FIFO must be a phantom-free drop: only real.bin remains.
+            assert result.entries.len() == 1u64
+            assert result.entries[0].name == "real.bin"
+            assert result.total == 10u64
+            assert result.total_files == 1u64
+            assert result.permission_errors == 0u64
+        }
+    }
+}

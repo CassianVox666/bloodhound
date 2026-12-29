@@ -1,0 +1,208 @@
+namespace bloodhound
+
+priv fn view_for(
+    name: str,
+    path: str,
+    method: CleanMethod,
+    excludes: Vec<str>,
+    total: u64,
+    files: u64,
+) -> CleanTargetView {
+    CleanTargetView {
+        target: CleanupTarget {
+            name: name.clone(),
+            category: "Test".clone(),
+            description: "test target".clone(),
+            paths: [path.clone()].to_vec(),
+            exclude_names: excludes.clone(),
+            method: method.clone(),
+            requires_root: false,
+            default_selected: true,
+        },
+        total_bytes: total,
+        file_count: files,
+    }
+}
+
+test "cleaner dry run reports totals and deletes nothing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/a.bin", "hello")?
+        std.sys.write_text("$root/b.bin", "world!")?
+        let v = view_for("t", root, CleanMethod.RemoveContents, Vec.new<str>(), 11u64, 2u64)
+        let sum = clean_targets([v].to_vec(), true, "50M")
+        assert sum.dry_run
+        assert sum.total_freed_bytes == 11u64
+        assert sum.total_removed_items == 2u64
+        assert sum.results.len() == 1u64
+        assert sum.results[0].name == "t"
+        assert sum.results[0].freed_bytes == 11u64
+        assert sum.results[0].removed_items == 2u64
+        assert sum.results[0].errors.len() == 0u64
+        assert (std.sys.Fs.exists("$root/a.bin") ?? false)
+        assert (std.sys.Fs.exists("$root/b.bin") ?? false)
+    }
+}
+
+test "cleaner remove contents deletes entries and keeps root" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/a.bin", "hello")?
+        std.sys.Fs.create_dir("$root/sub")?
+        std.sys.write_text("$root/sub/nested.bin", "nested")?
+        std.sys.Fs.symlink("$root/a.bin", "$root/link.bin")?
+        let v = view_for("t", root, CleanMethod.RemoveContents, Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert !sum.dry_run
+        assert sum.total_removed_items == 3u64
+        assert sum.results[0].errors.len() == 0u64
+        assert sum.total_freed_bytes == 11u64
+        assert (std.sys.Fs.exists(root) ?? false)
+        assert !(std.sys.Fs.exists("$root/a.bin") ?? false)
+        assert !(std.sys.Fs.exists("$root/sub") ?? false)
+        assert !(std.sys.Fs.exists("$root/link.bin") ?? false)
+        let remaining = std.sys.Fs.list(root) ?? Vec.new<std.sys.DirEntry>()
+        assert remaining.len() == 0u64
+    }
+}
+
+test "cleaner remove contents honours exclude names" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir("$root/keep")?
+        std.sys.write_text("$root/keep/inner", "x")?
+        std.sys.write_text("$root/drop.bin", "abc")?
+        let v = view_for("t", root, CleanMethod.RemoveContents, ["keep"].to_vec(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert sum.total_removed_items == 1u64
+        assert sum.total_freed_bytes == 3u64
+        assert (std.sys.Fs.exists("$root/keep/inner") ?? false)
+        assert !(std.sys.Fs.exists("$root/drop.bin") ?? false)
+    }
+}
+
+test "cleaner remove matching files only deletes matching" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/one.deb", "1234")?
+        std.sys.write_text("$root/keep.txt", "keep")?
+        std.sys.Fs.create_dir("$root/pkg")?
+        std.sys.write_text("$root/pkg/two.deb", "123456")?
+        let v = view_for("t", root, CleanMethod.RemoveMatchingFiles([".deb"].to_vec()), Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert sum.total_removed_items == 2u64
+        assert sum.total_freed_bytes == 10u64
+        assert !(std.sys.Fs.exists("$root/one.deb") ?? false)
+        assert !(std.sys.Fs.exists("$root/pkg/two.deb") ?? false)
+        assert (std.sys.Fs.exists("$root/keep.txt") ?? false)
+    }
+}
+
+test "cleaner remove matching files respects root exclude dirs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir("$root/skip")?
+        std.sys.write_text("$root/skip/inner.deb", "123")?
+        std.sys.write_text("$root/out.deb", "45")?
+        let v = view_for("t", root, CleanMethod.RemoveMatchingFiles([".deb"].to_vec()), ["skip"].to_vec(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert sum.total_removed_items == 1u64
+        assert sum.total_freed_bytes == 2u64
+        assert (std.sys.Fs.exists("$root/skip/inner.deb") ?? false)
+        assert !(std.sys.Fs.exists("$root/out.deb") ?? false)
+    }
+}
+
+test "cleaner refuses unsafe roots and records an error" {
+    provide { std.sys.Host } {
+        let v = view_for("t", "/", CleanMethod.RemoveContents, Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert sum.results[0].errors.len() == 1u64
+        assert sum.results[0].errors[0].starts_with("Refused unsafe path: /")
+        let v2 = view_for("t", "/usr", CleanMethod.RemoveContents, Vec.new<str>(), 0u64, 0u64)
+        let sum2 = clean_targets([v2].to_vec(), false, "50M")
+        assert sum2.results[0].errors.len() == 1u64
+        assert sum2.results[0].errors[0].starts_with("Refused unsafe path: /usr")
+    }
+}
+
+test "cleaner records missing root error and continues other targets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/keep.bin", "abc")?
+        let missing = view_for("missing", std.path.join(root, "nope"), CleanMethod.RemoveContents, Vec.new<str>(), 0u64, 0u64)
+        let ok = view_for("ok", root, CleanMethod.RemoveContents, Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([missing, ok].to_vec(), false, "50M")
+        assert sum.results.len() == 2u64
+        assert sum.results[0].errors.len() == 1u64
+        assert sum.results[0].errors[0].starts_with("${root}/nope: ")
+        assert sum.results[1].errors.len() == 0u64
+        assert sum.results[1].removed_items == 1u64
+        assert !(std.sys.Fs.exists("$root/keep.bin") ?? false)
+    }
+}
+
+test "cleaner reports missing journalctl or status failure gracefully" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.write_text("$root/data.bin", "hello")?
+        // JournalVacuum shells out to journalctl (which may or may not exist in
+        // the test environment); either way it must not panic and never deletes root files.
+        let v = view_for("journal", root, CleanMethod.JournalVacuum, Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        assert sum.results.len() == 1u64
+        assert sum.results[0].name == "journal"
+        assert (std.sys.Fs.exists("$root/data.bin") ?? false)
+        // Dry-run for journal reports the scan totals without invoking journalctl.
+        let v2 = view_for("journal", root, CleanMethod.JournalVacuum, Vec.new<str>(), 5u64, 1u64)
+        let sum2 = clean_targets([v2].to_vec(), true, "50M")
+        assert sum2.total_freed_bytes == 5u64
+        assert sum2.total_removed_items == 1u64
+    }
+}
+
+test "cleaner errors are capped at ten" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Root bypasses directory write permission checks, so chmod 555 cannot
+        // make the removals fail.
+        if std.os.current_euid() == Option.Some(0u32) {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("bloodhound_clean")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = std.r#test.TempDir.path(td)
+        std.sys.Fs.create_dir("$root/sub")?
+        for i in 0..12 {
+            std.sys.write_text("$root/sub/f${i}.deb", "x")?
+        }
+        // Readable+executable but not writable: Fs.list succeeds, Fs.remove
+        // fails with permission denied for every .deb.
+        let dir_fd = std.sys.Fs.open("$root/sub", std.sys.OpenHow.Read)?
+        let _ = try { std.os.fchmod(dir_fd.borrow().raw_fd(), 0o555)? } catch { std.os.Errno { .. } => () }
+        std.sys.Fs.close_quiet(move dir_fd)
+        let v = view_for("t", root, CleanMethod.RemoveMatchingFiles([".deb"].to_vec()), Vec.new<str>(), 0u64, 0u64)
+        let sum = clean_targets([v].to_vec(), false, "50M")
+        // Restore the directory mode so TempDir cleanup can remove it.
+        try {
+            let restore_fd = std.sys.Fs.open("$root/sub", std.sys.OpenHow.Read)?
+            let _ = try { std.os.fchmod(restore_fd.borrow().raw_fd(), 0o755)? } catch { std.os.Errno { .. } => () }
+            std.sys.Fs.close_quiet(move restore_fd)
+        } catch { std.sys.IoError { .. } => () }
+        assert sum.results[0].errors.len() == 10u64
+        assert sum.results[0].removed_items == 0u64
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bloodhound"
+    entry: "bloodhound.main"
+    deps: [
+        Dep { name: "batatui", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["statvfs"] }
+}

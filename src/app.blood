@@ -1,0 +1,715 @@
+namespace bloodhound
+
+/// Active top-level tab in the TUI.
+@derive(Copy, Eq) pub enum ActiveTab {
+    Cleanup,
+    DiskMap,
+}
+
+/// Lifecycle state of the app.
+@derive(Copy, Eq) pub enum AppMode {
+    Scanning,
+    MappingFs,
+    Browsing,
+    ConfirmClean,
+    Cleaning,
+    CleanReport,
+    Theme,
+}
+
+/// Which pane has keyboard focus on the Cleanup tab.
+@derive(Copy, Eq) pub enum PaneFocus {
+    Targets,
+    Files,
+}
+
+/// Which pane has keyboard focus on the Disk & FS Map tab.
+@derive(Copy, Eq) pub enum MapFocus {
+    Disks,
+    Entries,
+}
+
+/// A single cleanable file surfaced in the detail table.
+pub struct FileEntry {
+    pub path: str
+    pub size: u64
+}
+
+/// A cleanup target together with its scan totals.
+pub struct ScannedTarget {
+    pub target: CleanupTarget
+    pub total_bytes: u64
+    pub file_count: u64
+    pub permission_errors: u64
+    pub largest_files: Vec<FileEntry>
+}
+
+/// Full scan report across all discovered Linux targets.
+pub struct ScanReport {
+    pub targets: Vec<ScannedTarget>
+    pub total_bytes: u64
+    pub total_files: u64
+    pub elapsed_ms: u64
+}
+
+/// Outcome of a finished filesystem mapping.
+pub struct FsMapView {
+    pub entries: Vec<MapEntry>
+    pub total_bytes: u64
+    pub total_files: u64
+    pub elapsed_ms: u64
+    pub permission_errors: u64
+    pub root: str = ""
+}
+
+/// Navigation state of a list: the selected index, or `.None` when the list is empty.
+pub struct ListState {
+    pub selected: Option<u64> = .None
+}
+
+/// Navigation state of a table: the selected row, or `.None` when the table is empty.
+pub struct TableState {
+    pub selected: Option<u64> = .None
+}
+
+/// All UI state for one TUI session. Pure state: no I/O lives here.
+pub struct App {
+    pub active_tab: ActiveTab = .Cleanup
+    pub mode: AppMode = .Scanning
+    pub focus: PaneFocus = .Targets
+    pub map_focus: MapFocus = .Entries
+    pub should_quit: bool = false
+    pub dry_run: bool = false
+    pub journal_keep: str = "50M"
+
+    // Cleanup tab state
+    pub targets: Vec<ScannedTarget> = Vec.new()
+    pub selected: Vec<bool> = Vec.new()
+    pub total_reclaimable: u64 = 0
+    pub total_files: u64 = 0
+    pub scan_elapsed_ms: u64 = 0
+    pub target_state: ListState = ListState { selected: .None }
+    pub file_state: TableState = TableState { selected: .None }
+    pub clean_summary: Option<CleanSummary> = .None
+
+    // Disk & Filesystem Map tab state
+    pub disks: Vec<DiskInfo> = Vec.new()
+    pub disk_state: TableState = TableState { selected: .None }
+    pub fs_map: Option<FsMapView> = .None
+    pub map_entry_state: TableState = TableState { selected: .None }
+    pub map_target_path: str = ""
+
+    pub status_message: str = ""
+    pub spinner_tick: u64 = 0
+
+    /// Set by `switch_tab(.DiskMap)` and consumed by the job driver, which
+    /// calls `refresh_disks`. Mirrors Rust `App::switch_tab`'s synchronous
+    /// `self.refresh_disks()` while keeping `switch_tab` pure.
+    pub needs_disk_refresh: bool = false
+
+    /// `$HOME` resolved once at `App` creation (Rust's `dirs::home_dir()` at
+    /// `App::new`); `""` when unset or empty. Keeps `display_path` pure so the
+    /// batatui `Application` trait method can call `render` without effects.
+    pub home: str = ""
+
+    /// Active theme. Loaded once from the config file at `App` creation and
+    /// changed only through the in-app theme menu (or by editing the config
+    /// file before the next start).
+    pub theme: Theme = default_theme()
+    /// True while the theme menu modal is open (`AppMode.Theme`).
+    pub theme_open: bool = false
+    /// Index into `builtin_themes()` of the row highlighted in the menu.
+    pub theme_selected: u64 = 0
+    /// Config file location shown in the theme menu ("" when no home is set).
+    pub config_path: str = ""
+}
+
+/// A fresh app before any scan, map, or clean has been kicked off.
+pub fn new_app_with(dry_run: bool, move journal_keep: str, start_on_map: bool) -> App needs { std.sys.Env, std.sys.Fs } {
+    let app = App {
+        dry_run: dry_run,
+        journal_keep: journal_keep,
+        status_message: "Initializing...".clone(),
+        spinner_tick: 0,
+        mode: if start_on_map { .MappingFs } else { .Scanning },
+        active_tab: if start_on_map { .DiskMap } else { .Cleanup },
+        home: app_home_dir() ?? "",
+        theme: load_theme_path(),
+        config_path: config_path(),
+    }
+    app
+}
+
+/// The app's initial state: starts on the Cleanup tab in `Scanning` mode.
+pub fn new_app() -> App needs { std.sys.Env, std.sys.Fs } {
+    new_app_with(false, "50M".clone(), false)
+}
+
+pub fn App.switch_tab(mut app: App, tab: ActiveTab) {
+    if app.mode != .Browsing {
+        return
+    }
+    app.active_tab = tab
+    match tab {
+        .Cleanup => {
+            if app.targets.is_empty() {
+                app.start_scan()
+            }
+        }
+        .DiskMap => {
+            // Rust's `switch_tab` calls `self.refresh_disks()` here; the port
+            // keeps `switch_tab` pure and lets the job driver perform it.
+            app.needs_disk_refresh = true
+            if app.fs_map is .None {
+                let path = app.map_target_path.clone()
+                app.start_fs_map(path)
+            }
+        }
+    }
+}
+
+pub fn App.start_scan(mut app: App) {
+    app.mode = .Scanning
+    app.status_message = "Scanning common Linux junk locations in parallel...".clone()
+}
+
+pub fn App.start_fs_map(mut app: App, path: str) {
+    app.map_target_path = path.clone()
+    app.mode = .MappingFs
+    app.status_message = "Mapping filesystem usage for ${path}..."
+}
+
+/// Begins a clean over the currently checked targets.
+///
+/// Ownership note: Rust's `start_clean` builds `chosen: Vec<ScannedTarget>`
+/// (selected targets zipped with `self.selected`) and moves it into the clean
+/// worker, so the clean set is frozen at start. The port has no worker; the
+/// selection stays stable in the synchronous design and `main.blood::run_clean`
+/// re-derives the chosen set from `app.selected` at execution time. The
+/// authority for the clean set therefore remains `app.selected`.
+pub fn App.start_clean(mut app: App) {
+    let chosen = app.selected_count()
+    if chosen == 0u64 {
+        app.status_message = "No targets selected to clean.".clone()
+        app.mode = .Browsing
+        return
+    }
+    app.mode = .Cleaning
+    app.status_message = if app.dry_run {
+        "Simulating cleanup (dry-run)...".clone()
+    } else {
+        "Cleaning selected targets...".clone()
+    }
+}
+
+/// Applies a completed scan report: fills the targets and default selection,
+/// refreshes the summary totals, and enters `Browsing`.
+pub fn App.apply_scan(mut app: App, move report: ScanReport) {
+    app.total_reclaimable = report.total_bytes
+    app.total_files = report.total_files
+    app.scan_elapsed_ms = report.elapsed_ms
+    let selected: Vec<bool> = Vec.with_capacity(report.targets.len())
+    for i in 0..report.targets.len() {
+        let scanned = report.targets[i]
+        selected.push(scanned.target.default_selected && scanned.total_bytes > 0u64)
+    }
+    app.selected = selected
+    app.targets = report.targets
+
+    if !app.targets.is_empty() {
+        app.target_state.selected = .Some(0)
+        app.reset_file_selection()
+    } else {
+        app.target_state.selected = .None
+    }
+
+    app.mode = .Browsing
+    app.status_message = "Scan finished in ${report.elapsed_ms} ms — ${format_bytes(report.total_bytes)} reclaimable across ${report.total_files} files."
+}
+
+/// Applies a completed clean: records the summary and enters `CleanReport`.
+pub fn App.apply_clean(mut app: App, move summary: CleanSummary) {
+    let prefix = if summary.dry_run { "[DRY-RUN] Would free" } else { "Freed" }
+    app.status_message = "${prefix} ${format_bytes(summary.total_freed_bytes)} across ${summary.total_removed_items} items."
+    app.clean_summary = .Some(summary)
+    app.mode = .CleanReport
+}
+
+/// Applies a completed filesystem map: stores the view and enters `Browsing`.
+pub fn App.apply_map(mut app: App, move view: FsMapView) {
+    let skip_note = if view.permission_errors > 0u64 {
+        " (${view.permission_errors} skipped: permissions)"
+    } else {
+        ""
+    }
+    app.status_message = "Mapped ${view.root} in ${view.elapsed_ms} ms — ${format_bytes(view.total_bytes)} across ${view.total_files} files (${view.entries.len()} entries)${skip_note}"
+    let has_entries = !view.entries.is_empty()
+    app.fs_map = .Some(view)
+    app.map_entry_state.selected = if has_entries { .Some(0) } else { .None }
+    app.mode = .Browsing
+}
+
+// --- Cleanup tab helpers ---
+
+/// The currently highlighted target, if any.
+pub fn App.current_target(app: App) -> Option<ScannedTarget> {
+    if app.target_state.selected is .Some(i) {
+        return app.targets.get_cloned(i)
+    }
+    .None
+}
+
+/// Total bytes of the currently checked targets.
+pub fn App.selected_bytes(app: App) -> u64 {
+    let total = 0u64
+    let n = if app.selected.len() < app.targets.len() { app.selected.len() } else { app.targets.len() }
+    for i in 0..n {
+        if app.selected[i] {
+            total = total + app.targets[i].total_bytes
+        }
+    }
+    total
+}
+
+/// Number of currently checked targets.
+pub fn App.selected_count(app: App) -> u64 {
+    let count = 0u64
+    for i in 0..app.selected.len() {
+        if app.selected[i] {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn App.toggle_current_selection(mut app: App) {
+    if app.target_state.selected is .Some(i) {
+        if i < app.selected.len() {
+            app.selected[i] = !app.selected[i]
+        }
+    }
+}
+
+pub fn App.toggle_select_all(mut app: App) {
+    let all_selected = !app.selected.is_empty()
+    if all_selected {
+        for i in 0..app.selected.len() {
+            if !app.selected[i] {
+                all_selected = false
+            }
+        }
+    }
+    for i in 0..app.selected.len() {
+        app.selected[i] = !all_selected
+    }
+}
+
+pub fn App.toggle_focus(mut app: App) {
+    match app.active_tab {
+        .Cleanup => {
+            app.focus = match app.focus {
+                .Targets => .Files,
+                .Files => .Targets,
+            }
+        }
+        .DiskMap => {
+            app.map_focus = match app.map_focus {
+                .Disks => .Entries,
+                .Entries => .Disks,
+            }
+        }
+    }
+}
+
+pub fn App.next_item(mut app: App) {
+    match app.active_tab {
+        .Cleanup => match app.focus {
+            .Targets => {
+                if app.targets.is_empty() {
+                    return
+                }
+                let len = app.targets.len()
+                let next = if app.target_state.selected is .Some(i) { (i + 1u64) % len } else { 0u64 }
+                app.target_state.selected = .Some(next)
+                app.reset_file_selection()
+            }
+            .Files => {
+                let len = current_file_count(app)
+                if len == 0u64 {
+                    return
+                }
+                let next = if app.file_state.selected is .Some(i) { (i + 1u64) % len } else { 0u64 }
+                app.file_state.selected = .Some(next)
+            }
+        },
+        .DiskMap => match app.map_focus {
+            .Disks => {
+                if app.disks.is_empty() {
+                    return
+                }
+                let len = app.disks.len()
+                let next = if app.disk_state.selected is .Some(i) { (i + 1u64) % len } else { 0u64 }
+                app.disk_state.selected = .Some(next)
+            }
+            .Entries => {
+                let len = map_entry_count(app)
+                if len == 0u64 {
+                    return
+                }
+                let next = if app.map_entry_state.selected is .Some(i) { (i + 1u64) % len } else { 0u64 }
+                app.map_entry_state.selected = .Some(next)
+            }
+        },
+    }
+}
+
+pub fn App.prev_item(mut app: App) {
+    match app.active_tab {
+        .Cleanup => match app.focus {
+            .Targets => {
+                if app.targets.is_empty() {
+                    return
+                }
+                let len = app.targets.len()
+                let prev = match app.target_state.selected {
+                    .Some(0) | .None => len - 1u64,
+                    .Some(i) => i - 1u64,
+                }
+                app.target_state.selected = .Some(prev)
+                app.reset_file_selection()
+            }
+            .Files => {
+                let len = current_file_count(app)
+                if len == 0u64 {
+                    return
+                }
+                let prev = match app.file_state.selected {
+                    .Some(0) | .None => len - 1u64,
+                    .Some(i) => i - 1u64,
+                }
+                app.file_state.selected = .Some(prev)
+            }
+        },
+        .DiskMap => match app.map_focus {
+            .Disks => {
+                if app.disks.is_empty() {
+                    return
+                }
+                let len = app.disks.len()
+                let prev = match app.disk_state.selected {
+                    .Some(0) | .None => len - 1u64,
+                    .Some(i) => i - 1u64,
+                }
+                app.disk_state.selected = .Some(prev)
+            }
+            .Entries => {
+                let len = map_entry_count(app)
+                if len == 0u64 {
+                    return
+                }
+                let prev = match app.map_entry_state.selected {
+                    .Some(0) | .None => len - 1u64,
+                    .Some(i) => i - 1u64,
+                }
+                app.map_entry_state.selected = .Some(prev)
+            }
+        },
+    }
+}
+
+// --- Disk & FS Map navigation ---
+
+pub fn App.map_enter_selected(mut app: App) {
+    if app.mode != .Browsing {
+        return
+    }
+    match app.map_focus {
+        .Disks => {
+            if app.disk_state.selected is .Some(idx) {
+                if idx < app.disks.len() {
+                    let mount = app.disks[idx].mount.clone()
+                    app.map_focus = .Entries
+                    app.start_fs_map(mount)
+                }
+            }
+        }
+        .Entries => {
+            let target: Option<str> = .None
+            if app.fs_map is .Some(view) {
+                if app.map_entry_state.selected is .Some(i) {
+                    if i < view.entries.len() {
+                        let entry = view.entries[i]
+                        if entry.is_dir {
+                            target = .Some(entry.path.clone())
+                        }
+                    }
+                }
+            }
+            if target is .Some(dir_path) {
+                app.start_fs_map(dir_path)
+            } else {
+                app.status_message = "Selected entry is a file (select a directory to drill in).".clone()
+            }
+        }
+    }
+}
+
+pub fn App.map_go_parent(mut app: App) {
+    if app.mode != .Browsing {
+        return
+    }
+    let path = app.map_target_path.clone()
+    let parent = parent_dir(path)
+    if path == "/" || path == "" {
+        app.status_message = "Already at filesystem root (/).".clone()
+        return
+    }
+    if parent != "" && parent != app.map_target_path {
+        app.start_fs_map(parent)
+    } else {
+        app.status_message = "Already at filesystem root (/).".clone()
+    }
+}
+
+/// `Path::parent` for the simple slash-separated paths the mapper uses.
+fn parent_dir(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let mut_end = n
+    if path.byte(n - 1u64) == 47u8 {
+        mut_end = n - 1u64
+    }
+    let i = mut_end
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Resets the file-detail selection to the first file of the current target, if any.
+pub fn App.reset_file_selection(mut app: App) {
+    let has_files = current_file_count(app) > 0u64
+    app.file_state.selected = if has_files { .Some(0) } else { .None }
+}
+
+fn current_file_count(app: App) -> u64 {
+    if app.current_target() is .Some(t) {
+        return t.largest_files.len()
+    }
+    0u64
+}
+
+fn map_entry_count(app: App) -> u64 {
+    if app.fs_map is .Some(view) {
+        return view.entries.len()
+    }
+    0u64
+}
+
+// --- Key handling ---
+
+/// Decoded intent of one batatui key event.
+@derive(Eq) pub enum KeyInput {
+    Up,
+    Down,
+    Tab,
+    ShiftTab,
+    Enter,
+    Esc,
+    Backspace,
+    Right,
+    Left,
+    Char(str),
+}
+
+/// Maps a batatui key string (as carried by `Event.Key`) to a `KeyInput`.
+pub fn key_input(move key: str) -> KeyInput {
+    match key {
+        "j" | "\x1b[B" => .Down,
+        "k" | "\x1b[A" => .Up,
+        "\t" => .Tab,
+        "\x1b[Z" => .ShiftTab,
+        "\r" | "\n" | "\x1b[C" | "l" => .Enter,
+        "\x1b" => .Esc,
+        "\x7f" | "\x08" => .Backspace,
+        "\x1b[D" => .Left,
+        _ => .Char(key),
+    }
+}
+
+/// Handles one batatui key event against the app state.
+///
+/// Returns `true` when the app should quit (`q` in Browsing/Scanning/Cleaning/MappingFs,
+/// or in CleanReport). Mirrors Rust `main.rs::handle_key`.
+///
+/// Effectful only for theme persistence: applying a theme in the theme menu
+/// writes the single `theme` key to the config file so both customization
+/// interfaces stay in sync. All other keys stay pure.
+pub fn handle_key(mut app: App, key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let prev_theme = app.theme.name.clone()
+    let quit = handle_key_input(mut app, key_input(key.clone()))
+    if app.theme.name != prev_theme {
+        let _ = save_theme_path(app.theme.name.clone())
+        app.status_message = "Theme set to ${app.theme.name}.".clone()
+    }
+    quit
+}
+
+/// Handles one decoded key input against the app state. Returns `true` to quit.
+pub fn handle_key_input(mut app: App, input: KeyInput) -> bool {
+    match app.mode {
+        .Scanning | .Cleaning | .MappingFs => {
+            if input is .Char(c) && c == "q" {
+                app.should_quit = true
+                return true
+            }
+        }
+        .Browsing => {
+            // Global tab switching & quit
+            if input is .Char(c) {
+                if c == "q" {
+                    app.should_quit = true
+                    return true
+                }
+                if c == "1" {
+                    app.switch_tab(.Cleanup)
+                    return false
+                }
+                if c == "2" {
+                    app.switch_tab(.DiskMap)
+                    return false
+                }
+                if c == "t" {
+                    app.theme_open = true
+                    app.mode = .Theme
+                    app.theme_selected = 0
+                    return false
+                }
+            }
+            if input is .Down {
+                app.next_item()
+                return false
+            }
+            if input is .Up {
+                app.prev_item()
+                return false
+            }
+            if input is .Tab || input is .ShiftTab {
+                app.toggle_focus()
+                return false
+            }
+
+            // Tab-specific controls
+            match app.active_tab {
+                .Cleanup => {
+                    if input is .Char(c) {
+                        if c == " " {
+                            app.toggle_current_selection()
+                        } else if c == "a" {
+                            app.toggle_select_all()
+                        } else if c == "d" {
+                            app.dry_run = !app.dry_run
+                            app.status_message = if app.dry_run {
+                                "Dry-run mode enabled (no files will be deleted).".clone()
+                            } else {
+                                "Live mode enabled (confirmed cleanups will delete files).".clone()
+                            }
+                        } else if c == "r" {
+                            app.start_scan()
+                        } else if c == "c" {
+                            confirm_or_hint(mut app)
+                        }
+                    } else if input is .Enter {
+                        confirm_or_hint(mut app)
+                    }
+                }
+                .DiskMap => {
+                    if input is .Enter || input is .Right {
+                        app.map_enter_selected()
+                    } else if input is .Left || input is .Backspace {
+                        app.map_go_parent()
+                    } else if input is .Char(c) {
+                        if c == "l" {
+                            app.map_enter_selected()
+                        } else if c == "h" {
+                            app.map_go_parent()
+                        } else if c == "H" {
+                            let home = if app.home.len() > 0u64 { app.home.clone() } else { "/".clone() }
+                            app.start_fs_map(home)
+                        } else if c == "r" {
+                            let path = app.map_target_path.clone()
+                            app.start_fs_map(path)
+                        }
+                    }
+                }
+            }
+        }
+        .ConfirmClean => {
+            if input is .Char(c) && (c == "y" || c == "Y") {
+                app.start_clean()
+            } else if (input is .Char(c) && (c == "n" || c == "N")) || input is .Esc {
+                app.mode = .Browsing
+            }
+        }
+        .CleanReport => {
+            if input is .Char(c) && c == "r" {
+                app.start_scan()
+            } else if input is .Enter || input is .Esc {
+                app.mode = .Browsing
+            } else if input is .Char(c) && c == "q" {
+                app.should_quit = true
+                return true
+            }
+        }
+        .Theme => {
+            // The theme menu is a selection list: navigation moves the
+            // highlight, Enter applies the highlighted theme (persisted by
+            // `handle_key`), Esc closes without changing anything.
+            if input is .Up {
+                if app.theme_selected > 0u64 {
+                    app.theme_selected = app.theme_selected - 1u64
+                }
+            } else if input is .Down {
+                let last = builtin_themes().len() - 1u64
+                if app.theme_selected < last {
+                    app.theme_selected = app.theme_selected + 1u64
+                }
+            } else if input is .Enter {
+                let themes = builtin_themes()
+                if app.theme_selected < themes.len() {
+                    app.theme = themes[app.theme_selected].clone()
+                }
+                app.theme_open = false
+                app.mode = .Browsing
+            } else if input is .Esc {
+                app.theme_open = false
+                app.mode = .Browsing
+            }
+        }
+    }
+    false
+}
+
+/// `$HOME` when set and non-empty.
+fn app_home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) && h.len() > 0u64 {
+        return .Some(h)
+    }
+    .None
+}
+
+fn confirm_or_hint(mut app: App) {
+    if app.selected_count() > 0u64 {
+        app.mode = .ConfirmClean
+    } else {
+        app.status_message = "Select at least one target with Space first.".clone()
+    }
+}

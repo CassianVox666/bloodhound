@@ -1,0 +1,75 @@
+namespace bloodhound
+
+/// Formats a byte count into a concise human-readable IEC unit string, matching
+/// `scanner.rs::format_bytes`: binary units with 0 decimals for bytes, 1 decimal
+/// below GiB, and 2 decimals at GiB and above.
+pub fn format_bytes(bytes: u64) -> str {
+    let kib: f64 = 1024.0
+    let mib: f64 = kib * 1024.0
+    let gib: f64 = mib * 1024.0
+    let tib: f64 = gib * 1024.0
+
+    let b: f64 = bytes.to_f64()
+    if b >= tib {
+        let out: str = ""
+        out.push_f64_ties_even(b / tib, 2)
+        out.push(" TiB")
+        out
+    } else if b >= gib {
+        let out: str = ""
+        out.push_f64_ties_even(b / gib, 2)
+        out.push(" GiB")
+        out
+    } else if b >= mib {
+        let out: str = ""
+        out.push_f64_ties_even(b / mib, 1)
+        out.push(" MiB")
+        out
+    } else if b >= kib {
+        let out: str = ""
+        out.push_f64_ties_even(b / kib, 1)
+        out.push(" KiB")
+        out
+    } else {
+        let out: str = ""
+        out.push_u64(bytes)
+        out.push(" B")
+        out
+    }
+}
+
+test "format_bytes bytes" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1023) == "1023 B"
+}
+
+test "format_bytes kibibytes" {
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+}
+
+test "format_bytes mebibytes" {
+    assert format_bytes(1024 * 1024) == "1.0 MiB"
+}
+
+test "format_bytes gibibytes" {
+    assert format_bytes(1 << 30) == "1.00 GiB"
+}
+
+test "format_bytes tebibytes" {
+    assert format_bytes(1 << 40) == "1.00 TiB"
+}
+
+test "format_bytes u64 max" {
+    assert format_bytes(0xFFFF_FFFF_FFFF_FFFF) == "16777216.00 TiB"
+}
+
+test "format_bytes ties to even kib" {
+    // 1280 / 1024 = 1.25 exactly; Rust `{:.1}` rounds the tie to even: "1.2 KiB".
+    assert format_bytes(1280) == "1.2 KiB"
+}
+
+test "format_bytes ties to even mib" {
+    // 1310720 / 1048576 = 1.25 exactly; Rust `{:.1}` rounds the tie to even: "1.2 MiB".
+    assert format_bytes(1310720) == "1.2 MiB"
+}

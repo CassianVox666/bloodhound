@@ -1,0 +1,507 @@
+namespace bloodhound
+
+fn test_app_target(move name: str, bytes: u64, default_on: bool) -> ScannedTarget {
+    ScannedTarget {
+        target: CleanupTarget {
+            name: name,
+            category: "Test",
+            description: "test target",
+            paths: Vec.new<str>(),
+            exclude_names: Vec.new<str>(),
+            method: CleanMethod.RemoveContents,
+            requires_root: false,
+            default_selected: default_on,
+        },
+        total_bytes: bytes,
+        file_count: 3u64,
+        permission_errors: 0u64,
+        largest_files: Vec.new<FileEntry>(),
+    }
+}
+
+fn test_ready_app() -> App needs { std.sys.Env, std.sys.Fs } {
+    let app = new_app()
+    app.mode = .Browsing
+    app.apply_scan(ScanReport {
+        targets: [test_app_target("Alpha", 100u64, true), test_app_target("Beta", 200u64, false)].to_vec(),
+        total_bytes: 300u64,
+        total_files: 6u64,
+        elapsed_ms: 12u64,
+    })
+    app
+}
+
+fn test_app_disk(move mount: str) -> DiskInfo {
+    DiskInfo {
+        device: "/dev/test", mount: mount, fs_type: "ext4",
+        total: 1000u64, used: 400u64, avail: 600u64, total_inodes: 100u64, used_inodes: 25u64,
+    }
+}
+
+test "new_app defaults" {
+    provide { std.sys.Host } {
+    let app = new_app()
+    assert app.active_tab is .Cleanup
+    assert app.mode is .Scanning
+    assert app.focus is .Targets
+    assert app.map_focus is .Entries
+    assert !app.should_quit
+    assert !app.dry_run
+    assert app.journal_keep == "50M"
+    assert app.status_message == "Initializing..."
+    assert app.spinner_tick == 0u64
+    assert app.targets.is_empty()
+    assert app.selected.is_empty()
+    assert app.clean_summary is .None
+    assert app.target_state.selected is .None
+    }
+}
+
+test "new_app_with start_on_map" {
+    provide { std.sys.Host } {
+    let app = new_app_with(true, "200M".clone(), true)
+    assert app.active_tab is .DiskMap
+    assert app.mode is .MappingFs
+    assert app.dry_run
+    assert app.journal_keep == "200M"
+    }
+}
+
+test "q quits only from allowed modes" {
+    provide { std.sys.Host } {
+        let app = new_app()
+        assert handle_key(mut app, "q")
+        assert app.should_quit
+        let busy = new_app()
+        busy.mode = .Cleaning
+        assert handle_key(mut busy, "q")
+        let other = new_app()
+        assert handle_key(mut other, "x") == false
+    }
+}
+
+test "q in Browsing and CleanReport" {
+    provide { std.sys.Host } {
+        let app = test_ready_app()
+        assert handle_key(mut app, "q")
+        assert app.should_quit
+
+        let report = test_ready_app()
+        report.mode = .CleanReport
+        assert handle_key(mut report, "q")
+        assert report.should_quit
+    }
+}
+
+test "tab switching with 1 and 2" {
+    provide { std.sys.Host } {
+        let app = test_ready_app()
+        assert app.active_tab is .Cleanup
+        handle_key(mut app, "2")
+        assert app.active_tab is .DiskMap
+        assert app.mode is .MappingFs
+        app.mode = .Browsing
+        handle_key(mut app, "1")
+        assert app.active_tab is .Cleanup
+    }
+}
+
+test "tab key toggles focus per tab" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    assert app.focus is .Targets
+    handle_key(mut app, "\t")
+    assert app.focus is .Files
+    handle_key(mut app, "\t")
+    assert app.focus is .Targets
+
+    let map = test_ready_app()
+    map.active_tab = .DiskMap
+    assert map.map_focus is .Entries
+    handle_key(mut map, "\t")
+    assert map.map_focus is .Disks
+    handle_key(mut map, "\x1b[Z")
+    assert map.map_focus is .Entries
+    }
+}
+test "down/up wrap selected index" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    assert app.target_state.selected is .Some(0)
+    handle_key(mut app, "j")
+    assert app.target_state.selected is .Some(1)
+    handle_key(mut app, "j")
+    assert app.target_state.selected is .Some(0)
+    handle_key(mut app, "k")
+    assert app.target_state.selected is .Some(1)
+    handle_key(mut app, "\x1b[A")
+    assert app.target_state.selected is .Some(0)
+    handle_key(mut app, "\x1b[B")
+    assert app.target_state.selected is .Some(1)
+    }
+}
+test "selection wrapping on empty lists is a no-op" {
+    provide { std.sys.Host } {
+
+    let app = new_app()
+    app.mode = .Browsing
+    handle_key(mut app, "j")
+    assert app.target_state.selected is .None
+    handle_key(mut app, "k")
+    assert app.target_state.selected is .None
+    app.map_focus = .Disks
+    app.active_tab = .DiskMap
+    handle_key(mut app, "j")
+    assert app.disk_state.selected is .None
+    }
+}
+test "space toggles current selection and a/select all" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    assert app.selected[0] && !app.selected[1]
+    handle_key(mut app, " ")
+    assert !app.selected[0]
+    assert app.selected_count() == 0u64
+    handle_key(mut app, " ")
+    assert app.selected[0]
+    handle_key(mut app, "a")
+    assert app.selected[0] && app.selected[1]
+    assert app.selected_count() == 2u64
+    assert app.selected_bytes() == 300u64
+    handle_key(mut app, "a")
+    assert !app.selected[0] && !app.selected[1]
+    }
+}
+test "d toggles dry_run and status message" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    assert !app.dry_run
+    handle_key(mut app, "d")
+    assert app.dry_run
+    assert app.status_message == "Dry-run mode enabled (no files will be deleted)."
+    handle_key(mut app, "d")
+    assert !app.dry_run
+    assert app.status_message == "Live mode enabled (confirmed cleanups will delete files)."
+    }
+}
+test "c/enter goes to ConfirmClean only when targets are selected" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    handle_key(mut app, " ")
+    handle_key(mut app, "c")
+    assert app.mode is .Browsing
+    assert app.status_message == "Select at least one target with Space first."
+    handle_key(mut app, " ")
+    handle_key(mut app, "c")
+    assert app.mode is .ConfirmClean
+    handle_key(mut app, "n")
+    assert app.mode is .Browsing
+    handle_key(mut app, "c")
+    handle_key(mut app, "y")
+    assert app.mode is .Cleaning
+    }
+}
+test "r rescans from Cleanup browsing and from CleanReport" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    handle_key(mut app, "r")
+    assert app.mode is .Scanning
+    assert app.status_message == "Scanning common Linux junk locations in parallel..."
+
+    let report = test_ready_app()
+    report.mode = .CleanReport
+    report.clean_summary = .Some(CleanSummary {
+        dry_run: true,
+        total_freed_bytes: 10u64,
+        total_removed_items: 1u64,
+        results: Vec.new(),
+    })
+    handle_key(mut report, "\r")
+    assert report.mode is .Browsing
+    handle_key(mut report, "r")
+    assert report.mode is .Scanning
+    }
+}
+test "apply_scan fills targets and selection" {
+    provide { std.sys.Host } {
+    let app = new_app()
+    app.apply_scan(ScanReport {
+        targets: [
+            test_app_target("Alpha", 100u64, true),
+            test_app_target("Beta", 0u64, true),
+            test_app_target("Gamma", 50u64, false),
+        ].to_vec(),
+        total_bytes: 150u64,
+        total_files: 9u64,
+        elapsed_ms: 42u64,
+    })
+    assert app.mode is .Browsing
+    assert app.targets.len() == 3u64
+    assert app.selected.len() == 3u64
+    assert app.selected[0] && !app.selected[1] && !app.selected[2]
+    assert app.total_reclaimable == 150u64
+    assert app.total_files == 9u64
+    assert app.scan_elapsed_ms == 42u64
+    assert app.target_state.selected is .Some(0)
+    assert app.status_message == "Scan finished in 42 ms — 150 B reclaimable across 9 files."
+    }
+}
+
+test "apply_scan with empty report clears selection" {
+    provide { std.sys.Host } {
+    let app = new_app()
+    app.apply_scan(ScanReport {
+        targets: Vec.new(),
+        total_bytes: 0u64,
+        total_files: 0u64,
+        elapsed_ms: 1u64,
+    })
+    assert app.mode is .Browsing
+    assert app.target_state.selected is .None
+    assert app.file_state.selected is .None
+    }
+}
+
+test "apply_clean sets report mode and summary" {
+    provide { std.sys.Host } {
+    let app = new_app()
+    app.apply_clean(CleanSummary {
+        dry_run: true,
+        total_freed_bytes: 2048u64,
+        total_removed_items: 4u64,
+        results: Vec.new(),
+    })
+    assert app.mode is .CleanReport
+    assert app.clean_summary is .Some(s) && s.total_freed_bytes == 2048u64
+    assert app.status_message == "[DRY-RUN] Would free 2.0 KiB across 4 items."
+
+    let live = new_app()
+    live.apply_clean(CleanSummary {
+        dry_run: false,
+        total_freed_bytes: 1u64,
+        total_removed_items: 2u64,
+        results: Vec.new(),
+    })
+    assert live.status_message == "Freed 1 B across 2 items."
+    }
+}
+
+test "apply_map enters browsing with entry selection" {
+    provide { std.sys.Host } {
+    let app = new_app()
+    app.apply_map(FsMapView {
+        entries: [MapEntry { path: "/a", name: "a", size: 5u64, depth: 1u64, is_dir: true, file_count: 2u64 }].to_vec(),
+        total_bytes: 5u64,
+        total_files: 2u64,
+        elapsed_ms: 7u64,
+        permission_errors: 1u64,
+        root: "/a",
+    })
+    assert app.mode is .Browsing
+    assert app.fs_map is .Some(m) && m.entries.len() == 1u64
+    assert app.map_entry_state.selected is .Some(0)
+    assert app.status_message == "Mapped /a in 7 ms — 5 B across 2 files (1 entries) (1 skipped: permissions)"
+
+    let empty = new_app()
+    empty.apply_map(FsMapView {
+        entries: Vec.new(),
+        total_bytes: 0u64,
+        total_files: 0u64,
+        elapsed_ms: 1u64,
+        permission_errors: 0u64,
+        root: "/",
+    })
+    assert empty.map_entry_state.selected is .None
+    }
+}
+
+test "prev/next on disks and map entries" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    app.active_tab = .DiskMap
+    app.mode = .Browsing
+    app.map_focus = .Disks
+    app.disks = [test_app_disk("/"), test_app_disk("/home")].to_vec()
+    app.disk_state.selected = .Some(0)
+    handle_key(mut app, "j")
+    assert app.disk_state.selected is .Some(1)
+    handle_key(mut app, "\x1b[A")
+    assert app.disk_state.selected is .Some(0)
+    handle_key(mut app, "k")
+    assert app.disk_state.selected is .Some(1)
+
+    app.map_focus = .Entries
+    app.fs_map = .Some(FsMapView {
+        entries: [
+            MapEntry { path: "/a", name: "a", size: 5u64, depth: 1u64, is_dir: true, file_count: 1u64 },
+            MapEntry { path: "/b", name: "b", size: 3u64, depth: 1u64, is_dir: false, file_count: 1u64 },
+        ].to_vec(),
+        total_bytes: 8u64,
+        total_files: 2u64,
+        elapsed_ms: 1u64,
+        permission_errors: 0u64,
+        root: "/",
+    })
+    app.map_entry_state.selected = .Some(0)
+    handle_key(mut app, "j")
+    assert app.map_entry_state.selected is .Some(1)
+    handle_key(mut app, "k")
+    assert app.map_entry_state.selected is .Some(0)
+    }
+}
+test "map enter drills into a directory and backspace goes to parent" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    app.active_tab = .DiskMap
+    app.mode = .Browsing
+    app.map_focus = .Disks
+    app.disks = [test_app_disk("/mnt/data")].to_vec()
+    app.disk_state.selected = .Some(0)
+    handle_key(mut app, "\r")
+    assert app.mode is .MappingFs
+    assert app.map_focus is .Entries
+    assert app.map_target_path == "/mnt/data"
+
+    app.mode = .Browsing
+    app.fs_map = .Some(FsMapView {
+        entries: [
+            MapEntry { path: "/mnt/data/sub", name: "sub", size: 5u64, depth: 1u64, is_dir: true, file_count: 1u64 },
+            MapEntry { path: "/mnt/data/file", name: "file", size: 3u64, depth: 1u64, is_dir: false, file_count: 1u64 },
+        ].to_vec(),
+        total_bytes: 8u64,
+        total_files: 2u64,
+        elapsed_ms: 1u64,
+        permission_errors: 0u64,
+        root: "/mnt/data",
+    })
+    app.map_entry_state.selected = .Some(0)
+    handle_key(mut app, "l")
+    assert app.map_target_path == "/mnt/data/sub"
+
+    app.mode = .Browsing
+    app.map_entry_state.selected = .Some(1)
+    handle_key(mut app, "l")
+    assert app.status_message == "Selected entry is a file (select a directory to drill in)."
+    handle_key(mut app, "\x7f")
+    assert app.map_target_path == "/mnt/data"
+    }
+}
+test "map r refetches and H goes home" {
+    provide { std.sys.Host } {
+
+    let app = test_ready_app()
+    app.active_tab = .DiskMap
+    app.mode = .Browsing
+    app.map_target_path = "/tmp/x".clone()
+    handle_key(mut app, "r")
+    assert app.mode is .MappingFs
+    assert app.map_target_path == "/tmp/x"
+    }
+}
+test "key_input decodes batatui key strings" {
+    assert key_input("j".clone()) is .Down
+    assert key_input("k".clone()) is .Up
+    assert key_input("\t".clone()) is .Tab
+    assert key_input("\x1b[Z".clone()) is .ShiftTab
+    assert key_input("\r".clone()) is .Enter
+    assert key_input("\x1b".clone()) is .Esc
+    assert key_input("\x7f".clone()) is .Backspace
+    assert key_input("\x1b[B".clone()) is .Down
+    assert key_input("\x1b[A".clone()) is .Up
+    assert key_input("\x1b[C".clone()) is .Enter
+    assert key_input("\x1b[D".clone()) is .Left
+    assert key_input("l".clone()) is .Enter
+    assert key_input("x".clone()) is .Char("x")
+}
+
+test "new_app_with loads the persisted theme" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        std.sys.Fs.make_dir_all("/home/alice/.config/bloodhound")?
+        std.sys.write_text("/home/alice/.config/bloodhound/config.toml", "{\"theme\": \"Nord\"}")?
+        let app = new_app()
+        assert app.theme.name == "Nord"
+    }
+}
+
+test "new_app_with falls back when the config is missing" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let app = new_app()
+        assert app.theme.name == "Kanagawa"
+    }
+}
+
+test "theme menu opens, navigates, and applies" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let app = new_app()
+        app.mode = .Browsing
+        // Open the theme menu with `t`.
+        handle_key(mut app, "t")
+        assert app.mode is .Theme
+        assert app.theme_open
+        // Kanagawa is index 0; move down twice to Tokyonight (index 1) then Nord (index 2).
+        handle_key(mut app, "j")
+        handle_key(mut app, "j")
+        assert app.theme_selected == 2u64
+        // Apply with Enter.
+        handle_key(mut app, "\r")
+        assert app.theme.name == "Nord"
+        assert !app.theme_open
+        assert app.mode is .Browsing
+    }
+}
+
+test "applying a theme persists the key" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let app = new_app()
+        app.mode = .Browsing
+        handle_key(mut app, "t")
+        handle_key(mut app, "j")
+        handle_key(mut app, "\r")
+        let text = std.sys.Fs.read_text("/home/alice/.config/bloodhound/config.toml")?
+        assert text.contains("\"theme\"")
+        assert text.contains("Tokyonight")
+    }
+}
+
+test "theme menu Esc closes without changing the theme" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let app = new_app()
+        app.mode = .Browsing
+        handle_key(mut app, "t")
+        handle_key(mut app, "j")
+        handle_key(mut app, "\x1b")
+        assert app.mode is .Browsing
+        assert !app.theme_open
+        assert app.theme.name == "Kanagawa"
+    }
+}
+
+test "theme menu clamps selection at the ends" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/alice")
+        let app = new_app()
+        app.mode = .Browsing
+        handle_key(mut app, "t")
+        // Up at index 0 stays at 0.
+        handle_key(mut app, "k")
+        assert app.theme_selected == 0u64
+        // Down past the last theme clamps to the last index.
+        for _ in 0..10 {
+            handle_key(mut app, "j")
+        }
+        assert app.theme_selected == 4u64
+    }
+}

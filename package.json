@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@vincentkoc/blood-anything": "github:vincentkoc/blood-anything"
+  }
+}

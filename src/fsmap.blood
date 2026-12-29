@@ -1,0 +1,224 @@
+namespace bloodhound
+
+/// A single top-level entry (directory or file) inside a mapped directory.
+pub struct MapEntry {
+    pub path: str
+    pub name: str
+    pub size: u64
+    pub depth: u64
+    pub is_dir: bool
+    pub file_count: u64
+}
+
+/// Aggregated space map for a single directory, with immediate children sorted by size.
+pub struct MapResult {
+    pub entries: Vec<MapEntry>
+    pub total: u64
+    pub total_files: u64
+    pub elapsed_ms: u64
+    pub permission_errors: u64
+}
+
+/// Maps disk usage for immediate children of `root`, staying on the same filesystem.
+/// Ported from `fsmap.rs::map_directory`: every child directory is measured recursively
+/// (byte total, unique-inode file count, skipped-entry error count); symlinks and files
+/// count as a single entry of their own length; children differing in device from
+/// `root` (other mounts) are excluded. Entries come back sorted by size descending.
+pub fn map_directory(root: str) -> MapResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let top = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } =>
+        return MapResult {
+            entries: Vec.new<MapEntry>(),
+            total: 0u64,
+            total_files: 0u64,
+            elapsed_ms: 0u64,
+            permission_errors: 1u64,
+        }
+    }
+    let start = std.sys.Clock.now()
+    let root_dev = dir_device(root)
+    let paths: Vec<str> = Vec.with_capacity<str>(top.len())
+    for i in 0..top.len() {
+        let name = top[i].name.clone()
+        let child: str = if root == "/" { "/$name" } else { "$root/$name" }
+        paths.push(child)
+    }
+
+    let measured: Vec<Option<(MapEntry, u64)>> = std.tasks.par_map(
+        paths.view_of(),
+        |child: str| -> Option<(MapEntry, u64)> {
+            measure_child(child, root_dev)
+        },
+    )
+
+    let entries: Vec<MapEntry> = Vec.with_capacity<MapEntry>(measured.len())
+    let total = 0u64
+    let total_files = 0u64
+    let errors = 0u64
+    measured.drain_with { move slot => match slot {
+        .Some(pair) => {
+            let (entry, errs) = pair
+            total = total + entry.size
+            total_files = total_files + entry.file_count
+            errors = errors + errs
+            entries.push(move entry)
+        },
+        .None => (),
+    } }
+    entries.sort_by(|a: MapEntry, b: MapEntry| -> std.Ordering {
+        if a.size < b.size {
+            std.Ordering.Greater
+        } else if a.size > b.size {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+    MapResult { entries, total, total_files, elapsed_ms, permission_errors: errors }
+}
+
+/// Measures one immediate child of the mapped directory, or drops it when it vanishes,
+/// cannot be stat'ed, or lives on a different device than the mapped root.
+fn measure_child(child: str, root_dev: Option<u64>) -> Option<(MapEntry, u64)> needs { std.sys.Fs } {
+    let meta = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => return .None }
+    if root_dev is .Some(dev) {
+        if meta.file_id() is .Some(id) {
+            if id.dev != dev {
+                return .None
+            }
+        }
+    }
+    let name = base_name(child)
+    match meta.kind {
+        std.sys.FileKind.Dir => {
+            let counted = walk_dir_size(child)
+            .Some((
+                MapEntry {
+                    path: child.clone(),
+                    name,
+                    size: counted.size,
+                    depth: 0u64,
+                    is_dir: true,
+                    file_count: counted.files,
+                },
+                counted.errors,
+            ))
+        },
+        std.sys.FileKind.Symlink => .Some((
+            MapEntry {
+                path: child.clone(),
+                name,
+                size: meta.len,
+                depth: 0u64,
+                is_dir: false,
+                file_count: 1u64,
+            },
+            0u64,
+        )),
+        std.sys.FileKind.File => .Some((
+            MapEntry {
+                path: child.clone(),
+                name,
+                size: meta.len,
+                depth: 0u64,
+                is_dir: false,
+                file_count: 1u64,
+            },
+            0u64,
+        )),
+        _ => .None,
+    }
+}
+
+/// Totals for one subtree: byte sum, unique-inode file count, and skipped-entry errors.
+priv struct DirTotal {
+    size: u64
+    files: u64
+    errors: u64
+}
+
+struct DirWalk {
+    size: u64
+    files: u64
+    errors: u64
+    seen: Set<FileKey>
+    dev: Option<u64>
+}
+
+@derive(Eq, Hash)
+struct FileKey {
+    dev: u64
+    ino: u64
+}
+
+/// Recursively totals the regular files under `dir`, never crossing filesystems and
+/// counting each inode once (hard links); unreadable directories and files are skipped
+/// and counted as errors, matching the Rust `walk_dir_size` walk.
+fn walk_dir_size(dir: str) -> DirTotal needs { std.sys.Fs } {
+    let dev = dir_device(dir)
+    let st = DirWalk { size: 0u64, files: 0u64, errors: 0u64, seen: Set.new<FileKey>(), dev }
+    walk_into(dir, mut st)
+    DirTotal { size: st.size, files: st.files, errors: st.errors }
+}
+
+/// The device id carried by a path's lstat, when the platform reports one.
+fn dir_device(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let meta = try { std.sys.Fs.lstat(dir)? } catch { std.sys.IoError { .. } => return .None }
+    match meta.file_id() {
+        .Some(id) => .Some(id.dev),
+        .None => .None,
+    }
+}
+
+fn walk_into(dir: str, mut st: DirWalk) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        st.errors = st.errors + 1u64
+        return ()
+    } }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let child: str = if dir == "/" { "/$name" } else { "$dir/$name" }
+        let meta = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => {
+            st.errors = st.errors + 1u64
+            continue
+        } }
+        if st.dev is .Some(dev) {
+            if meta.file_id() is .Some(id) {
+                if id.dev != dev {
+                    continue
+                }
+            }
+        }
+        match meta.kind {
+            std.sys.FileKind.Dir => {
+                walk_into(child, mut st)
+            },
+            std.sys.FileKind.File => {
+                if meta.file_id() is .Some(id) {
+                    let key = FileKey { dev: id.dev, ino: id.low }
+                    if st.seen.contains(key.clone()) {
+                        continue
+                    }
+                    st.seen.insert(move key)
+                }
+                st.size = st.size + meta.len
+                st.files = st.files + 1u64
+            },
+            _ => (),
+        }
+    }
+}
+
+/// The final path component of `path` (Rust `Path::file_name`).
+fn base_name(path: str) -> str {
+    let trimmed = path.trim_end()
+    let n = trimmed.len()
+    let i = n
+    while i > 0 {
+        i = i - 1u64
+        if trimmed.byte(i) == 47u8 {
+            return trimmed[i + 1u64 .. n].clone()
+        }
+    }
+    trimmed.clone()
+}

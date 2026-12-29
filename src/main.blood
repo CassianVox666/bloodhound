@@ -1,0 +1,707 @@
+namespace bloodhound
+
+pub struct Cli {
+    pub report: bool = false
+    pub disks: bool = false
+    pub map_path: Option<str> = .None
+    pub start_map: bool = false
+    pub dry_run: bool = false
+    pub journal_keep: str = "50M"
+    pub no_tui: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub fn usage() -> str {
+    "Usage: bloodhound [OPTIONS]\n\nOptions:\n  --report            Print a non-interactive junk cleanup report and exit.\n  --disks             Print mounted filesystem disk usage and exit.\n  --map <PATH>        Map a directory's space usage and exit.\n  --start-map         Open directly on the Disk & FS Map tab in the TUI.\n  --dry-run           Start in dry-run mode (simulates cleanup without deleting files).\n  --journal-keep <N>  Maximum size of systemd journal logs to keep (e.g. 50M, 200M).\n  --no-tui            Do not start the interactive TUI; print a report instead.\n  -h, --help          Print this help and exit.\n  -V, --version       Print version information and exit."
+}
+
+pub fn parse_args(argv: Vec<str>) -> Cli fails { std.Malformed, std.NotFound } {
+    let cli = Cli {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv.get(i)?
+        if arg == "--report" {
+            cli.report = true
+        } else if arg == "--disks" {
+            cli.disks = true
+        } else if arg == "--start-map" {
+            cli.start_map = true
+        } else if arg == "--dry-run" {
+            cli.dry_run = true
+        } else if arg == "--no-tui" {
+            cli.no_tui = true
+        } else if arg == "--help" || arg == "-h" {
+            cli.help = true
+        } else if arg == "--version" || arg == "-V" {
+            cli.version = true
+        } else if arg == "--map" {
+            let next = i + 1
+            if next >= argv.len() {
+                fail std.Malformed { at: i }
+            }
+            cli.map_path = .Some(argv.get(next)?)
+            i = next
+        } else if arg == "--journal-keep" {
+            let next = i + 1
+            if next >= argv.len() {
+                fail std.Malformed { at: i }
+            }
+            cli.journal_keep = argv.get(next)?
+            i = next
+        } else {
+            fail std.Malformed { at: i }
+        }
+        i = i + 1
+    }
+    cli
+}
+
+// Reads a size suffix ("50M", "200M", "1G", "1024") and returns the
+// approximate byte budget used by the journal vacuum step.
+pub fn parse_journal_keep(s: str) -> u64 {
+    if s.len() == 0 { return 50 * 1024 * 1024 }
+    let last = s.byte(s.len() - 1)
+    let has_unit = last == 75 || last == 107 || last == 77 || last == 109 ||
+        last == 71 || last == 103 || last == 84 || last == 116
+    let n = if has_unit {
+        std.num.parse_u64(s[0..s.len() - 1]) ?? 0
+    } else {
+        std.num.parse_u64(s) ?? 0
+    }
+    let mult: u64 = if last == 75 || last == 107 {
+        1024
+    } else if last == 77 || last == 109 {
+        1024 * 1024
+    } else if last == 71 || last == 103 {
+        1024 * 1024 * 1024
+    } else if last == 84 || last == 116 {
+        1024 * 1024 * 1024 * 1024
+    } else {
+        1
+    }
+    n * mult
+}
+
+// --- CLI output formatting ---
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = if s.len() > width { s.len() } else { width }
+    while out.len() < n { out.push(" ") }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    let n = if s.len() > width { s.len() } else { width }
+    let pad = n - s.len()
+    let i: u64 = 0
+    while i < pad { out.push(" "); i = i + 1 }
+    out.push(s)
+    out
+}
+
+fn dashes(n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < n { out.push("-"); i = i + 1 }
+    out
+}
+
+fn num_str(n: u64) -> str {
+    let out: str = ""
+    out.push_u64(n)
+    out
+}
+
+fn push_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+/// Strips `$HOME` to `~/...` (ports `scanner.rs::display_path`). `home` is
+/// `App.home` (resolved once at app creation), so the function is pure.
+pub fn display_path(path: str, home: str) -> str {
+    if home.len() > 1 && path.starts_with(home) {
+        return "~/${path[home.len()..path.len()]}"
+    }
+    path.clone()
+}
+
+fn usage_ratio(d: DiskInfo) -> f64 {
+    if d.total == 0 { return 0.0 }
+    std.f64.clamp(d.used.to_f64() / d.total.to_f64(), 0.0, 1.0)
+}
+
+/// `$HOME` for the pure `display_path` helper in the CLI renderers.
+fn cli_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return home }
+    ""
+}
+
+fn notes_for(requires_root: bool, permission_errors: u64) -> str {
+    let notes: str = ""
+    if requires_root { notes.push("root") }
+    if permission_errors > 0 {
+        if notes.len() > 0 { notes.push(", ") }
+        notes.push("some paths skipped (permissions)")
+    }
+    notes
+}
+
+// --- CLI subcommand bodies (render into a caller buffer, mirroring main.rs) ---
+
+/// Inode identity for hardlink dedup by `(dev, inode)`.
+@derive(Eq, Hash)
+struct MainInodeKey {
+    dev: u64
+    ino: u64
+}
+
+/// Running totals for one target's walk (mirrors Rust `scan_target`).
+struct TargetScan {
+    bytes: u64
+    files: u64
+    errors: u64
+    largest: Vec<FileEntry>
+    seen: Set<MainInodeKey>
+}
+
+/// Whether `name` appears in the target's depth-1 exclusion list.
+fn contains_name(names: [str], name: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+fn child_path(dir: str, name: str) -> str {
+    if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+}
+
+/// Records one regular file into the per-target totals, deduplicating by
+/// `(dev, inode)` and keeping the top-50 largest files (Rust `scan_target`).
+fn record_file(mut st: TargetScan, path: str, meta: std.sys.Stat, patterns: [str]) -> bool {
+    if patterns.len() > 0 && !matches_patterns(path, patterns) {
+        return true
+    }
+    if meta.file_id() is .Some(id) {
+        let key = MainInodeKey { dev: id.dev, ino: id.low }
+        if st.seen.contains(key.clone()) {
+            return true
+        }
+        st.seen.insert(move key)
+    }
+    let size = meta.len
+    st.bytes = st.bytes + size
+    st.files = st.files + 1u64
+    if size > 0 {
+        st.largest.push(FileEntry { path: path.clone(), size })
+    }
+    true
+}
+
+/// Recursively walks `dir` for one target: excludes depth-1 names, applies the
+/// `RemoveMatchingFiles` pattern filter, dedups hardlinks, and counts skipped
+/// entries as permission errors (Rust `scan_target` + `WalkDir`).
+fn scan_target_walk(dir: str, depth: u64, exclude: [str], patterns: [str], mut st: TargetScan) needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        st.errors = st.errors + 1u64
+        return ()
+    } }
+    for i in 0..listed.len() {
+        let name = listed[i].name
+        if depth == 1u64 && contains_name(exclude, name) {
+            continue
+        }
+        let child = child_path(dir, name)
+        let meta = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => {
+            st.errors = st.errors + 1u64
+            continue
+        } }
+        match meta.kind {
+            std.sys.FileKind.Dir => {
+                scan_target_walk(child, depth + 1u64, exclude, patterns, mut st)
+            },
+            std.sys.FileKind.File => {
+                let _ = record_file(mut st, child, meta, patterns)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Walks every existing path of `target` with its own excludes, pattern filter,
+/// hardlink dedup and error accounting.
+fn aggregate_target(move target: CleanupTarget) -> ScannedTarget needs { std.sys.Fs } {
+    let st = TargetScan {
+        bytes: 0u64,
+        files: 0u64,
+        errors: 0u64,
+        largest: Vec.new<FileEntry>(),
+        seen: Set.new<MainInodeKey>(),
+    }
+    let patterns: Vec<str> = match target.method {
+        .RemoveMatchingFiles(pats) => pats,
+        _ => Vec.new<str>(),
+    }
+    for i in 0..target.paths.len() {
+        scan_target_walk(target.paths[i], 0u64, target.exclude_names, patterns.view_of(), mut st)
+    }
+    // Rust keeps the top-N largest files per target, sorted by size desc.
+    if st.largest.len() > 1 {
+        st.largest.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
+            if a.size < b.size {
+                std.Ordering.Greater
+            } else if a.size > b.size {
+                std.Ordering.Less
+            } else {
+                std.Ordering.Equal
+            }
+        })
+    }
+    let top: Vec<FileEntry> = Vec.new<FileEntry>()
+    let limit = if st.largest.len() > 50 { 50 } else { st.largest.len() }
+    for j in 0..limit {
+        top.push(st.largest[j].clone())
+    }
+    ScannedTarget {
+        target: target,
+        total_bytes: st.bytes,
+        file_count: st.files,
+        permission_errors: st.errors,
+        largest_files: top,
+    }
+}
+
+/// Builds the per-target scan totals for all discovered targets, sorted by
+/// reclaimable size descending (Rust `scan_all`).
+fn aggregate_targets() -> Vec<ScannedTarget> needs { std.sys.Env, std.sys.Fs } {
+    let targets = discover_targets()
+    let scanned: Vec<ScannedTarget> = Vec.with_capacity(targets.len())
+    targets.drain_with { move t => {
+        scanned.push(aggregate_target(move t))
+    } }
+    scanned.sort_by(|a: ScannedTarget, b: ScannedTarget| -> std.Ordering {
+        if a.total_bytes < b.total_bytes {
+            std.Ordering.Greater
+        } else if a.total_bytes > b.total_bytes {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    scanned
+}
+
+/// Ports `main.rs::print_cli_report` onto the scanner engine: discovers the
+/// cleanup targets, walks each target's existing paths with its own excludes /
+/// pattern filter / hardlink dedup, and renders the per-target summary table
+/// sorted by reclaimable size descending.
+pub fn render_cli_report(mut out: str) needs { std.sys.Env, std.sys.Fs } {
+    let scanned = aggregate_targets()
+    let total_files = 0u64
+    let total_bytes = 0u64
+    for i in 0..scanned.len() {
+        total_bytes = total_bytes + scanned[i].total_bytes
+        total_files = total_files + scanned[i].file_count
+    }
+
+    push_line(mut out, "bloodhound report — scanned in 0 ms (${total_files} files, ${format_bytes(total_bytes)} reclaimable)\n")
+    push_line(mut out, "${pad_right("TARGET", 28)} ${pad_right("CATEGORY", 15)} ${pad_left("SIZE", 12)} ${pad_left("FILES", 10)}  NOTES")
+    push_line(mut out, dashes(78))
+
+    for i in 0..scanned.len() {
+        let item = scanned[i]
+        let notes = notes_for(item.target.requires_root, item.permission_errors)
+        push_line(mut out, "${pad_right(item.target.name, 28)} ${pad_right(item.target.category, 15)} ${pad_left(format_bytes(item.total_bytes), 12)} ${pad_left(num_str(item.file_count), 10)}  ${notes}")
+    }
+}
+
+/// Ports `main.rs::print_cli_disks` onto the sysinfo engine.
+pub fn render_cli_disks(mut out: str, disks: [DiskInfo]) {
+    push_line(mut out, "${pad_right("MOUNT", 16)} ${pad_right("DEVICE", 18)} ${pad_right("FS", 8)} ${pad_left("USED", 10)} ${pad_left("AVAIL", 10)} ${pad_left("TOTAL", 10)}  USAGE")
+    push_line(mut out, dashes(94))
+
+    for i in 0..disks.len() {
+        let d = disks[i]
+        let ratio = usage_ratio(d)
+        let pct: str = ""
+        pct.push_f64(ratio * 100.0, 1)
+        push_line(mut out, "${pad_right(d.mount, 16)} ${pad_right(d.device, 18)} ${pad_right(d.fs_type, 8)} ${pad_left(format_bytes(d.used), 10)} ${pad_left(format_bytes(d.avail), 10)} ${pad_left(format_bytes(d.total), 10)}  ${usage_bar(d.used, d.total, 14)} ${pad_left(pct, 5)}%")
+    }
+}
+
+/// Ports `main.rs::print_cli_map` onto the fsmap engine: maps the directory's
+/// immediate children and renders the top 25 rows with a usage bar.
+pub fn render_cli_map(mut out: str, path: str) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let view = map_directory(path)
+    push_line(mut out, "Filesystem map for ${display_path(path, cli_home())} — ${format_bytes(view.total)} across ${view.total_files} files (scanned in ${view.elapsed_ms} ms)\n")
+
+    let total = if view.total > 0 { view.total } else { 1 }
+    let limit = if view.entries.len() > 25 { 25 } else { view.entries.len() }
+    for i in 0..limit {
+        let entry = view.entries[i]
+        let ratio = entry.size.to_f64() / total.to_f64()
+        let pct: str = ""
+        pct.push_f64(ratio * 100.0, 1)
+        let suffix = if entry.is_dir { "/" } else { "" }
+        push_line(mut out, "${pad_left(format_bytes(entry.size), 10)}  ${pad_left(pct, 5)}%  ${usage_bar(entry.size, total, 16)}  ${entry.name}${suffix}")
+    }
+}
+
+// --- Subcommands (stdout writers) ---
+
+pub fn print_cli_report() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let out: str = ""
+    render_cli_report(mut out)
+    std.os.print(out) ?? ()
+    std.os.print("\n") ?? ()
+}
+
+pub fn print_cli_disks() needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    let disks = list_disks()
+    let out: str = ""
+    render_cli_disks(mut out, disks.view_of())
+    std.os.print(out) ?? ()
+    std.os.print("\n") ?? ()
+}
+
+pub fn print_cli_map(path: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock } {
+    let out: str = ""
+    render_cli_map(mut out, path)
+    std.os.print(out) ?? ()
+    std.os.print("\n") ?? ()
+}
+
+// --- Interactive TUI loop (ports main.rs::run_tui + main.rs::handle_key) ---
+
+/// Session state handed to `batatui.run_app`: the pure `App` plus the
+/// `handle_key` quit flag. `handle_key` already sets `app.should_quit`; the
+/// loop mirrors the Rust control flow by returning `.Quit` as soon as it flips.
+pub struct Tui {
+    pub app: App
+    pub quit: bool = false
+}
+
+/// Effectful commands the pure key handler records; the batatui loop
+/// (`run_app`, which holds the host services) executes them after each event.
+pub struct TuiJob {
+    pub scan: bool = false
+    pub map: bool = false
+    pub clean: bool = false
+}
+
+/// The `$HOME` (or `/`) directory the Disk & FS Map tab starts on
+/// (Rust `dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))`).
+fn default_map_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return home
+    }
+    "/"
+}
+
+/// Ports `App::new`: seeds `App` with the live disk list (selected index 0
+/// when non-empty) and the default map path, then kicks off the initial map
+/// or scan exactly like `main.rs::run_tui`.
+fn tui_app(dry_run: bool, journal_keep: str, start_on_map: bool) -> Tui needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    let app = new_app_with(dry_run, journal_keep.clone(), start_on_map)
+    app.disks = list_disks()
+    if !app.disks.is_empty() {
+        app.disk_state.selected = .Some(0)
+    } else {
+        app.disk_state.selected = .None
+    }
+    let map_path = default_map_path()
+    app.map_target_path = map_path.clone()
+    let tui = Tui { app: app }
+    if start_on_map {
+        tui.app.start_fs_map(map_path)
+    } else {
+        tui.app.start_scan()
+    }
+    tui
+}
+
+fn refresh_disks(mut app: App) needs { std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    app.disks = list_disks()
+    if app.disks.is_empty() {
+        app.disk_state.selected = .None
+    } else if app.disk_state.selected is .None {
+        app.disk_state.selected = .Some(0)
+    } else if app.disk_state.selected is .Some(i) {
+        if i >= app.disks.len() {
+            app.disk_state.selected = .Some(0)
+        }
+    }
+}
+
+/// Builds a `ScanReport` from the scanner/target engines for the Cleanup tab
+/// (each `ScannedTarget` aggregates the files under that target's existing paths,
+/// with per-target excludes, pattern filtering, hardlink dedup and error accounting).
+fn run_scan() -> ScanReport needs { std.sys.Env, std.sys.Fs } {
+    let scanned = aggregate_targets()
+    let total_bytes = 0u64
+    let total_files = 0u64
+    for i in 0..scanned.len() {
+        total_bytes = total_bytes + scanned[i].total_bytes
+        total_files = total_files + scanned[i].file_count
+    }
+    ScanReport { targets: scanned, total_bytes: total_bytes, total_files: total_files, elapsed_ms: 0u64 }
+}
+
+fn run_map(path: str) -> FsMapView needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let result = map_directory(path)
+    FsMapView {
+        entries: result.entries,
+        total_bytes: result.total,
+        total_files: result.total_files,
+        elapsed_ms: result.elapsed_ms,
+        permission_errors: result.permission_errors,
+        root: path.clone(),
+    }
+}
+
+fn run_clean(app: App) -> CleanSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let views: Vec<CleanTargetView> = Vec.with_capacity(app.targets.len())
+    let n = if app.selected.len() < app.targets.len() { app.selected.len() } else { app.targets.len() }
+    for i in 0..n {
+        if app.selected[i] {
+            let t = app.targets[i]
+            views.push(CleanTargetView {
+                target: t.target.clone(),
+                total_bytes: t.total_bytes,
+                file_count: t.file_count,
+            })
+        }
+    }
+    clean_targets(views, app.dry_run, app.journal_keep.clone())
+}
+
+fn finish_scan(mut app: App, move report: ScanReport) needs { std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    refresh_disks(mut app)
+    app.apply_scan(move report)
+}
+
+fn finish_map(mut app: App, move view: FsMapView) needs { std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    refresh_disks(mut app)
+    app.apply_map(move view)
+}
+
+fn finish_clean(mut app: App, move summary: CleanSummary) needs { std.sys.Fs, std.os.Libc, std.mem.Arena, SysInfoSys } {
+    refresh_disks(mut app)
+    app.apply_clean(move summary)
+}
+
+/// Runs one pending engine job (if the app is in a busy mode) and folds its
+/// result back into `app`. Mirrors the worker-completion branch of Rust
+/// `App::poll_worker`; a no-op while the app is Browsing or in a modal.
+fn run_job(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, std.mem.Arena, SysInfoSys } {
+    if app.needs_disk_refresh {
+        refresh_disks(mut app)
+        app.needs_disk_refresh = false
+    }
+    match app.mode {
+        .Scanning => {
+            let report = run_scan()
+            finish_scan(mut app, move report)
+        }
+        .MappingFs => {
+            let path = app.map_target_path.clone()
+            let view = run_map(path)
+            finish_map(mut app, move view)
+        }
+        .Cleaning => {
+            let summary = run_clean(app)
+            finish_clean(mut app, move summary)
+        }
+        _ => {}
+    }
+}
+
+/// Whether `app` is in a busy mode whose engine job should run.
+fn job_pending(app: App) -> bool {
+    app.mode is .Scanning || app.mode is .MappingFs || app.mode is .Cleaning
+}
+
+/// Draws one full TUI frame sized to the terminal. Shared by the event loop
+/// and the pre-job spinner frame (see `run_job`'s caller).
+fn draw_frame(mut term: batatui.Terminal, fd: std.os.Fd, app: App) -> bool needs { std.sys.Tty, std.sys.Stdio } {
+    let size = std.sys.Tty.winsize(fd) ?? std.sys.Winsize { rows: 40, cols: 120, x_pixels: 0, y_pixels: 0 }
+    let area = batatui.rect(0, 0, size.cols.to_u64(), size.rows.to_u64())
+    let f = term.frame(area)
+    render(mut f, app)
+    let out = term.flush(move f)
+    std.sys.Stdio.write_out(out) ?? return false
+    true
+}
+
+/// Reads one terminal event (or `.Tick` after `wait_ms` without input),
+/// mirroring batatui's private `read_events`.
+fn tui_read_events(wait_ms: i32) -> Vec<batatui.Event> needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let status = std.os.term_poll(0, std.os.POLLIN, wait_ms)
+    if status == 0 || status == -std.os.EINTR {
+        return [.Tick]
+    }
+    if status < 0 {
+        return [.Key("\x04")]
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 {
+            return [.Key("\x04")]
+        }
+        let input = bytes.to_str() ?? ""
+        let incomplete = input.is_empty() || input.ends_with("\x1b") || input.ends_with("\x1b[") ||
+            input.ends_with("\x1bO") || (input.contains("\x1b[200~") && !input.contains("\x1b[201~"))
+        if !incomplete || bytes.len() > 1048576 || std.os.term_poll(0, std.os.POLLIN, 25) <= 0 {
+            return batatui.decode_events(input)
+        }
+    }
+}
+
+/// Ports `main.rs::run_tui`: raw mode + alternate screen, an 80 ms event
+/// loop that advances the spinner and runs pending engine jobs, draws each
+/// frame via `ui.render`, and routes every key through `app.blood::handle_key`.
+/// Terminal state is restored on every exit path (`defer`), like ratatui's
+/// init/restore.
+pub fn run_tui(dry_run: bool, journal_keep: str, start_on_map: bool) needs { std.sys.Tty, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, std.tasks.Tasks, std.mem.Arena, SysInfoSys } {
+    let tui = tui_app(dry_run, journal_keep, start_on_map)
+
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let saved = std.sys.Tty.raw_mode(fd) ?? return
+    defer { std.sys.Tty.restore(fd, saved) ?? () }
+
+    let enter = "\x1b[?25l\x1b[?1049h"
+    let leave = "\x1b[0m\x1b[?25h\x1b[?1049l"
+    std.sys.Stdio.write_out(enter) ?? return
+    defer { std.sys.Stdio.write_out(leave) ?? () }
+
+    let term = batatui.Terminal {}
+    loop {
+        // Render one spinner frame BEFORE blocking on a pending engine job so
+        // the user sees progress during multi-second scan/map/clean work.
+        if job_pending(tui.app) && !draw_frame(mut term, fd, tui.app) {
+            return
+        }
+        run_job(mut tui.app)
+        if !draw_frame(mut term, fd, tui.app) {
+            return
+        }
+        let events = tui_read_events(80) ?? return
+        for event in events {
+            match event {
+                .Key(key) => {
+                    if key == "\x03" || key == "\x04" {
+                        return
+                    }
+                    if handle_key(mut tui.app, key) || tui.app.should_quit {
+                        return
+                    }
+                }
+                .Tick => {
+                    tui.app.spinner_tick = tui.app.spinner_tick + 1
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn dispatch(cli: Cli) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.mem.Arena, SysInfoSys, std.sys.Clock, std.sys.Tty, std.sys.Process } {
+    if cli.help {
+        std.sys.Stdio.write_out("${usage()}\n") ?? ()
+        return
+    }
+    if cli.version {
+        std.sys.Stdio.write_out("bloodhound 0.1.0\n") ?? ()
+        return
+    }
+    if cli.report {
+        print_cli_report()
+        return
+    }
+    if cli.disks {
+        print_cli_disks()
+        return
+    }
+    if cli.map_path is .Some(path) {
+        print_cli_map(path)
+        return
+    }
+    if cli.no_tui {
+        print_cli_report()
+        return
+    }
+    run_tui(cli.dry_run, cli.journal_keep, cli.start_map)
+}
+
+pub fn main() {
+    provide { std.sys.Host, SysInfoSys, std.os.Libc, std.tasks.PoolTasks, std.mem.Arena } {
+        let argv = std.os.args()
+        let cli = try {
+            parse_args(argv)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: invalid arguments\n\n${usage()}")
+                std.os.exit(2)
+                Cli {}
+            }
+            std.NotFound { .. } => {
+                std.sys.Stdio.eprintln("error: invalid arguments\n\n${usage()}")
+                std.os.exit(2)
+                Cli {}
+            }
+        }
+        dispatch(cli)
+    }
+}
+
+test "parse_args defaults" {
+    let cli = parse_args([])?
+    assert !cli.dry_run
+    assert !cli.disks
+    assert cli.map_path.is_none()
+    assert cli.no_tui == false
+    assert cli.journal_keep == "50M"
+}
+
+test "parse_args flags" {
+    let cli = parse_args(["--dry-run", "--disks", "--map", "/usr", "--no-tui"])?
+    assert cli.dry_run
+    assert cli.disks
+    assert cli.no_tui
+    let .Some(p) = cli.map_path else { assert false; return }
+    assert p == "/usr"
+}
+
+test "parse_args rejects unknown flags and positionals" {
+    let ok1 = try { parse_args(["--bogus"])?; true } catch { std.Malformed { .. } => false, std.NotFound { .. } => false }
+    assert !ok1
+    let ok2 = try { parse_args(["--dry-run", "stray"])?; true } catch { std.Malformed { .. } => false, std.NotFound { .. } => false }
+    assert !ok2
+}
+
+test "journal keep sizes" {
+    assert parse_journal_keep("50M") == 50 * 1024 * 1024
+    assert parse_journal_keep("1G") == 1024 * 1024 * 1024
+    assert parse_journal_keep("1024") == 1024
+}
+
+test "column padding helpers" {
+    assert pad_right("ab", 4) == "ab  "
+    assert pad_right("abcd", 2) == "abcd"
+    assert pad_left("ab", 4) == "  ab"
+    assert pad_left("abcd", 2) == "abcd"
+    assert dashes(3) == "---"
+    assert num_str(42) == "42"
+}
+
+test "report notes combine root and permission skip" {
+    assert notes_for(false, 0) == ""
+    assert notes_for(true, 0) == "root"
+    assert notes_for(false, 2) == "some paths skipped (permissions)"
+    assert notes_for(true, 1) == "root, some paths skipped (permissions)"
+}

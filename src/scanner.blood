@@ -1,0 +1,78 @@
+namespace bloodhound
+
+/// A single scanned entry surfaced by `scan_all`.
+pub struct ScanEntry {
+    pub path: str
+    pub size: u64
+    pub kind: str
+}
+
+/// Identity of a regular file for hardlink de-duplication.
+@derive(Eq, Hash)
+priv struct ScanFileKey {
+    dev: u64
+    ino: u64
+}
+
+/// Walks `dirs` recursively and returns every entry found, in walk order, with its
+/// byte size (`0` for directories, symlinks, and other non-regular entries).
+/// Symlinks are not followed; unreadable directories and unstat-able files are skipped
+/// instead of failing the scan (the Rust `WalkDir` + skip-on-error behavior).
+/// Regular files sharing `(dev, inode)` are emitted once per root directory.
+pub fn scan_all(dirs: Vec<str>) -> Vec<ScanEntry> needs { std.sys.Fs, std.tasks.Tasks } {
+    let per_dir: Vec<Vec<ScanEntry>> = std.tasks.par_map(dirs.view_of(), |dir: str| -> Vec<ScanEntry> {
+        scan_dir(dir)
+    })
+    let out: Vec<ScanEntry> = Vec.new()
+    for i in 0..per_dir.len() {
+        let part = per_dir[i]
+        for j in 0..part.len() { out.push(ScanEntry { path: part[j].path.clone(), size: part[j].size, kind: part[j].kind.clone() }) }
+    }
+    out
+}
+
+/// Walks one root directory. Never fails: permission and IO errors are skipped.
+fn scan_dir(root: str) -> Vec<ScanEntry> needs { std.sys.Fs } {
+    let out: Vec<ScanEntry> = Vec.new()
+    let seen: Set<ScanFileKey> = Set.new()
+    walk_dir(root, mut out, mut seen)
+    out
+}
+
+/// Recursively appends every entry under `dir` to `out`, skipping regular files
+/// whose `(dev, inode)` was already emitted under this root.
+fn walk_dir(dir: str, mut out: Vec<ScanEntry>, mut seen: Set<ScanFileKey>) needs { std.sys.Fs } {
+    let entries: std.Vec<std.sys.DirEntry> = walk_list(dir)
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let child: str = if dir == "/" { "/$name" } else { "$dir/$name" }
+        match entries[i].kind {
+            std.sys.FileKind.Dir => {
+                out.push(ScanEntry { path: child.clone(), size: 0, kind: "dir" })
+                walk_dir(child, mut out, mut seen)
+            },
+            std.sys.FileKind.File => {
+                let meta = try { std.sys.Fs.lstat(child)? } catch { std.sys.IoError { .. } => continue }
+                if meta.file_id() is .Some(id) {
+                    let key = ScanFileKey { dev: id.dev, ino: id.low }
+                    if seen.contains(key.clone()) {
+                        continue
+                    }
+                    seen.insert(move key)
+                }
+                out.push(ScanEntry { path: child, size: meta.len, kind: "file" })
+            },
+            std.sys.FileKind.Symlink => {
+                out.push(ScanEntry { path: child, size: 0, kind: "symlink" })
+            },
+            std.sys.FileKind.Other => {
+                out.push(ScanEntry { path: child, size: 0, kind: "other" })
+            },
+        }
+    }
+}
+
+/// Reads a directory listing, returning an empty list on any IO error (skip-on-error).
+fn walk_list(dir: str) -> std.Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => std.Vec.new() }
+}

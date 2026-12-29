@@ -1,0 +1,219 @@
+namespace bloodhound
+
+/// Information about a mounted Linux filesystem/partition (mirrors
+/// `fsmap.rs::DiskInfo`; `mount` is the unescaped `mount_point`).
+pub struct DiskInfo {
+    pub device: str
+    pub mount: str
+    pub fs_type: str
+    pub total: u64
+    pub used: u64
+    pub avail: u64
+    pub total_inodes: u64
+    pub used_inodes: u64
+}
+
+/// glibc's `struct statvfs` on 64-bit Linux (x86_64/aarch64), verified against
+/// `/nix/store/...-glibc-2.44-57-dev/include/bits/statvfs.h`:
+///   f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree,
+///   f_favail, f_fsid, f_flag, f_namemax (all u64), f_type (u32),
+///   __f_spare (5 x i32) = 112 bytes.
+@repr(C) @derive(Copy)
+priv struct StatVfs {
+    f_bsize: u64
+    f_frsize: u64
+    f_blocks: u64
+    f_bfree: u64
+    f_bavail: u64
+    f_files: u64
+    f_ffree: u64
+    f_favail: u64
+    f_fsid: u64
+    f_flag: u64
+    f_namemax: u64
+    f_type: u32
+    f_spare: [i32; 5]
+}
+
+priv extern service SysInfoSys {
+    fn statvfs(path: std.ffi.CStr, mut buf: StatVfs) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+/// Filesystem types skipped by `list_disks`, verbatim from `fsmap.rs`.
+const IGNORED_FS_TYPES: [str; 26] = [
+    "autofs",
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fuse.gvfsd-fuse",
+    "fuse.portal",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nsfs",
+    "overlay",
+    "proc",
+    "pstore",
+    "ramfs",
+    "rpc_pipefs",
+    "securityfs",
+    "squashfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
+]
+
+fn is_ignored_fs_type(fs_type: str) -> bool {
+    let i: u64 = 0
+    while i < 26 {
+        if IGNORED_FS_TYPES[i] == fs_type { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Unescapes octal sequences in `/proc/mounts` (e.g. `\040` -> space),
+/// ported from `fsmap.rs::unescape_mount_path`.
+fn unescape_mount_path(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == 92 && i + 3 < n {
+            let a = raw.byte(i + 1)
+            let b = raw.byte(i + 2)
+            let c = raw.byte(i + 3)
+            let is_oct = a >= 48 && a <= 55 && b >= 48 && b <= 55 && c >= 48 && c <= 55
+            if is_oct {
+                let val: u8 = (a - 48) * 64 + (b - 48) * 8 + (c - 48)
+                out.push_scalar(val.to_u32())
+                i = i + 4
+                continue
+            }
+        }
+        out.push_scalar(raw.byte(i).to_u32())
+        i = i + 1
+    }
+    out
+}
+
+/// Queries `statvfs` for one mount, matching `fsmap.rs::query_statvfs`.
+/// Returns `.None` on failure (including `EINTR` treated like any errno),
+/// or a zero block size. Note: `capacity()` is total+avail; the Rust port
+/// drops mounts with total == 0 in `list_disks`.
+fn query_statvfs(move device: str, move mount: str, move fs_type: str) -> Option<DiskInfo> needs { SysInfoSys, std.mem.Arena } {
+    let c_path = std.ffi.CStr.from_str(mount) ?? return .None
+    let st: StatVfs = StatVfs {
+        f_bsize: 0, f_frsize: 0, f_blocks: 0, f_bfree: 0, f_bavail: 0,
+        f_files: 0, f_ffree: 0, f_favail: 0, f_fsid: 0, f_flag: 0,
+        f_namemax: 0, f_type: 0, f_spare: [0i32; 5],
+    }
+    let rc = SysInfoSys.statvfs(c_path, mut st) ?? return .None
+    if rc != 0 { return .None }
+
+    let block_size: u64 = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize }
+    if block_size == 0 { return .None }
+    let total_bytes = st.f_blocks * block_size
+    let free_bytes = st.f_bfree * block_size
+    let avail_bytes = st.f_bavail * block_size
+    let used_bytes = if total_bytes > free_bytes { total_bytes - free_bytes } else { 0 }
+    let total_inodes = st.f_files
+    let used_inodes = total_inodes.saturating_sub(st.f_ffree)
+    .Some(DiskInfo {
+        device: device,
+        mount: mount,
+        fs_type: fs_type,
+        total: total_bytes,
+        used: used_bytes,
+        avail: avail_bytes,
+        total_inodes: total_inodes,
+        used_inodes: used_inodes,
+    })
+}
+
+/// Reads `/proc/mounts` and queries `statvfs` for all real mounted filesystems,
+/// matching `fsmap.rs::list_disks` (de-duplicated by unescaped mount point).
+pub fn list_disks() -> Vec<DiskInfo> needs { std.sys.Fs, SysInfoSys, std.mem.Arena } {
+    let content = std.sys.Fs.read_text("/proc/mounts") ?? return Vec.new<DiskInfo>()
+    let seen_mounts: Set<str> = Set.new<str>()
+    let disks = Vec.new<DiskInfo>()
+
+    let lines = content.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines.get(li) ?? ""
+        li = li + 1
+        let parts = line.split(" ")
+        if parts.len() < 3 { continue }
+        let (device, raw_mount, fs_type) = try {
+            let d = parts.get(0)?.clone()
+            let m = parts.get(1)?.clone()
+            let t = parts.get(2)?.clone()
+            (d, m, t)
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        if is_ignored_fs_type(fs_type) { continue }
+        if device.starts_with("/dev/loop") { continue }
+        let mount = unescape_mount_path(raw_mount)
+        if !seen_mounts.insert(mount.clone()) { continue }
+        let info = query_statvfs(move device, move mount, move fs_type) ?? continue
+        if info.total > 0 { disks.push(move info) }
+    }
+
+    disks_sort(move disks)
+}
+
+fn disk_order(a: DiskInfo, b: DiskInfo) -> std.Ordering {
+    let ar = mount_rank(a.mount)
+    let br = mount_rank(b.mount)
+    if ar < br { return std.Ordering.Less }
+    if ar > br { return std.Ordering.Greater }
+    if a.total > b.total { return std.Ordering.Less }
+    if a.total < b.total { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+/// Sort with `/` first, then `/home`, then by total capacity descending
+/// (matches the `sort_by` in `fsmap.rs::list_disks`).
+pub fn disks_sort(move disks: Vec<DiskInfo>) -> Vec<DiskInfo> {
+    if disks.len() > 1 {
+        let xs = disks.slice_mut(0, disks.len())
+        xs.sort_by(|a, b| disk_order(a, b))
+    }
+    disks
+}
+
+fn mount_rank(mount: str) -> u8 {
+    if mount == "/" { 0u8 } else if mount == "/home" { 1u8 } else { 2u8 }
+}
+
+/// Renders a compact ASCII/Unicode usage bar of fixed character width,
+/// matching `fsmap.rs::usage_bar(ratio, width)`.
+pub fn usage_bar(used: u64, total: u64, width: u64) -> str {
+    let ratio: f64 = if total == 0 {
+        0.0
+    } else {
+        std.f64.clamp(used.to_f64() / total.to_f64(), 0.0, 1.0)
+    }
+    let filled = std.f64.round(ratio * width.to_f64()).to_u64()
+    let empty = width.saturating_sub(filled)
+    let out: str = ""
+    let i: u64 = 0
+    while i < filled {
+        out.push("█")
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < empty {
+        out.push("░")
+        j = j + 1
+    }
+    out
+}

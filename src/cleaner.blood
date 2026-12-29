@@ -1,0 +1,345 @@
+namespace bloodhound
+
+/// Outcome for cleaning a single target.
+pub struct TargetCleanResult {
+    pub name: str
+    pub freed_bytes: u64
+    pub removed_items: u64
+    pub errors: Vec<str>
+}
+
+/// Aggregated outcome across all selected targets.
+pub struct CleanSummary {
+    pub dry_run: bool
+    pub total_freed_bytes: u64
+    pub total_removed_items: u64
+    pub results: Vec<TargetCleanResult>
+}
+
+/// A target to clean, carrying its scan totals for dry-run reporting.
+pub struct CleanTargetView {
+    pub target: CleanupTarget
+    pub total_bytes: u64
+    pub file_count: u64
+}
+
+/// Executes cleanup across the provided targets.
+pub fn clean_targets(
+    targets: Vec<CleanTargetView>,
+    dry_run: bool,
+    journal_keep: str,
+) -> CleanSummary needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let results: Vec<TargetCleanResult> = Vec.with_capacity(targets.len())
+    let total_freed_bytes: u64 = 0u64
+    let total_removed_items: u64 = 0u64
+
+    for i in 0..targets.len() {
+        let res = clean_single(targets[i], dry_run, journal_keep)
+        total_freed_bytes = total_freed_bytes + res.freed_bytes
+        total_removed_items = total_removed_items + res.removed_items
+        results.push(res)
+    }
+
+    CleanSummary {
+        dry_run: dry_run,
+        total_freed_bytes: total_freed_bytes,
+        total_removed_items: total_removed_items,
+        results: results,
+    }
+}
+
+fn clean_single(
+    scanned: CleanTargetView,
+    dry_run: bool,
+    journal_keep: str,
+) -> TargetCleanResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target = scanned.target
+    let result = TargetCleanResult {
+        name: target.name.clone(),
+        freed_bytes: 0u64,
+        removed_items: 0u64,
+        errors: Vec.new<str>(),
+    }
+
+    if dry_run {
+        result.freed_bytes = scanned.total_bytes
+        result.removed_items = scanned.file_count
+        return result
+    }
+
+    match target.method {
+        .JournalVacuum => {
+            let before = measure_paths(target.paths.view_of())
+            let cmd = std.sys.command("journalctl")
+            std.sys.arg(mut cmd, "--vacuum-size=${journal_keep}")
+            let output: std.Result<std.sys.Output, std.sys.IoError> = try {
+                std.sys.Process.run_status(cmd)?
+            }
+            match output {
+                .Ok(out) => {
+                    match out.status {
+                        .Code { code } => {
+                            if code == 0u8 {
+                                let after = measure_paths(target.paths.view_of())
+                                result.freed_bytes = sat_sub(before, after)
+                                result.removed_items = 1u64
+                            } else {
+                                result.errors.push(journal_failure(out))
+                            }
+                        },
+                        _ => {
+                            result.errors.push(journal_failure(out))
+                        },
+                    }
+                },
+                .Err(err) => {
+                    result.errors.push("Failed to invoke journalctl: ${err}")
+                },
+            }
+        },
+        .RemoveContents => {
+            for root in target.paths {
+                if !is_safe_target_root(root) {
+                    result.errors.push("Refused unsafe path: ${root}")
+                    continue
+                }
+                let entries: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                    std.sys.Fs.list(root)?
+                }
+                match entries {
+                    .Ok(list) => {
+                        for j in 0..list.len() {
+                            let entry = list[j]
+                            let name = entry.name
+                            if target.exclude_names.contains(name) {
+                                continue
+                            }
+                            let path = if root == "/" { "/${name}" } else { "${root}/${name}" }
+                            let item_size = estimate_entry_size(path)
+                            let remove_res: std.Result<(), std.sys.IoError> = try {
+                                if entry.kind is .Symlink || entry.kind is .File {
+                                    std.sys.Fs.remove(path)?
+                                } else if entry.kind is .Dir {
+                                    std.sys.Fs.remove_tree(path)?
+                                } else {
+                                    std.sys.Fs.remove(path)?
+                                }
+                            }
+                            match remove_res {
+                                .Ok(_) => {
+                                    result.freed_bytes = result.freed_bytes + item_size
+                                    result.removed_items = result.removed_items + 1u64
+                                },
+                                .Err(e) => {
+                                    if result.errors.len() < 10u64 {
+                                        result.errors.push("${path}: ${e}")
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        result.errors.push("${root}: ${e}")
+                    },
+                }
+            }
+        },
+        .RemoveMatchingFiles(patterns) => {
+            for root in target.paths {
+                if !is_safe_target_root(root) {
+                    result.errors.push("Refused unsafe path: ${root}")
+                    continue
+                }
+                walk_matching(root, 0u64, target.exclude_names.view_of(), patterns.view_of(), mut result)
+            }
+        },
+    }
+
+    result
+}
+
+fn journal_failure(out: std.sys.Output) -> str {
+    let stderr = out.stderr.trim()
+    if stderr.is_empty() {
+        "journalctl exited with status ${out.status}"
+    } else {
+        stderr
+    }
+}
+
+fn walk_matching(
+    dir: str,
+    depth: u64,
+    exclude_names: [str],
+    patterns: [str],
+    mut result: TargetCleanResult,
+) needs { std.sys.Fs } {
+    let entries: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        std.sys.Fs.list(dir)?
+    }
+    match entries {
+        .Ok(list) => {
+            for j in 0..list.len() {
+                let entry = list[j]
+                let name = entry.name
+                let child_depth = depth + 1u64
+                if child_depth == 1u64 {
+                    if contains_str(exclude_names, name) {
+                        continue
+                    }
+                }
+                let path = if dir == "/" { "/${name}" } else { "${dir}/${name}" }
+                if entry.kind is .File {
+                    if matches_patterns(path, patterns) {
+                        let size = stat_len(path)
+                        let remove_res: std.Result<(), std.sys.IoError> = try {
+                            std.sys.Fs.remove(path)?
+                        }
+                        match remove_res {
+                            .Ok(_) => {
+                                result.freed_bytes = result.freed_bytes + size
+                                result.removed_items = result.removed_items + 1u64
+                            },
+                            .Err(e) => {
+                                if result.errors.len() < 10u64 {
+                                    result.errors.push("${path}: ${e}")
+                                }
+                            },
+                        }
+                    }
+                } else if entry.kind is .Dir {
+                    walk_matching(path, child_depth, exclude_names, patterns, mut result)
+                }
+            }
+        },
+        .Err(_) => {
+            // WalkDir flatten() skips unreadable directories silently.
+        },
+    }
+}
+
+/// Estimates the bytes removed by deleting `path`: 0 for a symlink, file size
+/// for a regular file, and the sum of regular-file sizes for a directory.
+fn estimate_entry_size(path: str) -> u64 needs { std.sys.Fs } {
+    let kind = try {
+        std.sys.Fs.lstat(path)?.kind
+    }
+    match kind {
+        .Ok(k) => {
+            if k is .Symlink {
+                return 0u64
+            }
+            if k is .File {
+                return stat_len(path)
+            }
+            match count_dir_files(path) {
+                .Ok(total) => total,
+                .Err(_) => 0u64,
+            }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+fn stat_len(path: str) -> u64 needs { std.sys.Fs } {
+    let len = try {
+        std.sys.Fs.lstat(path)?.len
+    }
+    match len {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Walks `dir` summing regular-file sizes; follows no symlinks.
+fn count_dir_files(dir: str) -> std.Result<u64, std.sys.IoError> needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    let list: Vec<std.sys.DirEntry> = match try { std.sys.Fs.list(dir)? } {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<std.sys.DirEntry>(),
+    }
+    for j in 0..list.len() {
+        let entry = list[j]
+        let path = if dir == "/" { "/${entry.name}" } else { "${dir}/${entry.name}" }
+        if entry.kind is .File {
+            total = total + stat_len(path)
+        } else if entry.kind is .Dir {
+            match count_dir_files(path) {
+                .Ok(n) => { total = total + n },
+                .Err(_) => (),
+            }
+        }
+    }
+    std.Result.Ok(total)
+}
+
+/// Total bytes of all regular files under `paths`, following no symlinks
+/// (Rust `scanner::measure_paths`, used before/after journalctl vacuum).
+fn measure_paths(paths: [str]) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    for i in 0..paths.len() {
+        let root = paths[i]
+        let exists = std.sys.Fs.exists(root) ?? false
+        if !exists {
+            continue
+        }
+        let kind = try { std.sys.Fs.lstat(root)?.kind }
+        match kind {
+            .Ok(k) => {
+                if k is .File {
+                    total = total + stat_len(root)
+                } else if k is .Dir {
+                    match count_dir_files(root) {
+                        .Ok(n) => { total = total + n },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    total
+}
+
+fn contains_str(names: [str], want: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+fn blocked_root(path: str) -> bool {
+    path == "/" ||
+        path == "/bin" ||
+        path == "/boot" ||
+        path == "/dev" ||
+        path == "/etc" ||
+        path == "/home" ||
+        path == "/lib" ||
+        path == "/lib64" ||
+        path == "/proc" ||
+        path == "/root" ||
+        path == "/sbin" ||
+        path == "/sys" ||
+        path == "/usr" ||
+        path == "/var"
+}
+
+/// Guardrail preventing accidental deletion of critical root directories.
+fn is_safe_target_root(path: str) -> bool needs { std.sys.Env } {
+    if blocked_root(path) {
+        return false
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        if path == home {
+            return false
+        }
+    }
+    true
+}

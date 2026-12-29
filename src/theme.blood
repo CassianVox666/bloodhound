@@ -1,0 +1,193 @@
+namespace bloodhound
+
+// ============================================================================
+// Built-in themes. A theme is a semantic palette: every widget in the TUI asks
+// the theme for a role color (accent, danger, ...) instead of hardcoding an
+// ANSI name. Five palettes ship built in; the persisted choice is a single
+// `theme` key in the config file (see config_path/load_theme_path).
+// ============================================================================
+
+/// One semantic color role of the UI. Roles are named by what they mark, not
+/// by hue, so a theme can repaint the whole app consistently.
+// (No @derive(Copy): the `name` field is a heap string; themes are moved
+// around as values and `App` holds exactly one.)
+pub struct Theme {
+    pub name: str
+    /// Base background of the app (panels paint over it).
+    pub bg: batatui.Color
+    /// Panel/box background tint.
+    pub panel: batatui.Color
+    /// Block titles and headings.
+    pub title: batatui.Color
+    /// Primary emphasis: focused borders, headers, selected rows.
+    pub accent: batatui.Color
+    /// De-emphasized text: hints, dividers, inactive borders.
+    pub muted: batatui.Color
+    /// Regular body text.
+    pub text: batatui.Color
+    /// Selected-row / highlight background.
+    pub highlight: batatui.Color
+    /// Success, savings, healthy usage.
+    pub ok: batatui.Color
+    /// Warning, dry-run badges, medium usage.
+    pub warn: batatui.Color
+    /// Danger, destructive actions, high usage.
+    pub danger: batatui.Color
+    /// Special accents: treemap, category labels, secondary data.
+    pub special: batatui.Color
+}
+
+/// The five built-in themes, in menu order.
+pub fn builtin_themes() -> Vec<Theme> {
+    [
+        Theme {
+            name: "Kanagawa".clone(),
+            bg: batatui.Color.Rgb(0x16, 0x16, 0x1d),
+            panel: batatui.Color.Rgb(0x1f, 0x1f, 0x28),
+            title: batatui.Color.Rgb(0xc8, 0xc0, 0x93),
+            accent: batatui.Color.Rgb(0x7e, 0x9c, 0xd8),
+            muted: batatui.Color.Rgb(0x72, 0x71, 0x69),
+            text: batatui.Color.Rgb(0xdc, 0xd7, 0xba),
+            highlight: batatui.Color.Rgb(0x2d, 0x4f, 0x67),
+            ok: batatui.Color.Rgb(0x98, 0xbb, 0x6c),
+            warn: batatui.Color.Rgb(0xe6, 0xc3, 0x84),
+            danger: batatui.Color.Rgb(0xff, 0x5d, 0x62),
+            special: batatui.Color.Rgb(0x95, 0x7f, 0xb8),
+        },
+        Theme {
+            name: "Tokyonight".clone(),
+            bg: batatui.Color.Rgb(0x1a, 0x1b, 0x26),
+            panel: batatui.Color.Rgb(0x24, 0x28, 0x3b),
+            title: batatui.Color.Rgb(0x7a, 0xa2, 0xf7),
+            accent: batatui.Color.Rgb(0x7d, 0xcf, 0xff),
+            muted: batatui.Color.Rgb(0x56, 0x5f, 0x89),
+            text: batatui.Color.Rgb(0xc0, 0xca, 0xf5),
+            highlight: batatui.Color.Rgb(0x33, 0x46, 0x7c),
+            ok: batatui.Color.Rgb(0x9e, 0xce, 0x6a),
+            warn: batatui.Color.Rgb(0xe0, 0xaf, 0x68),
+            danger: batatui.Color.Rgb(0xf7, 0x76, 0x8e),
+            special: batatui.Color.Rgb(0xbb, 0x9a, 0xf7),
+        },
+        Theme {
+            name: "Nord".clone(),
+            bg: batatui.Color.Rgb(0x2e, 0x34, 0x40),
+            panel: batatui.Color.Rgb(0x3b, 0x42, 0x52),
+            title: batatui.Color.Rgb(0x88, 0xc0, 0xd0),
+            accent: batatui.Color.Rgb(0x81, 0xa1, 0xc1),
+            muted: batatui.Color.Rgb(0x61, 0x6e, 0x88),
+            text: batatui.Color.Rgb(0xd8, 0xde, 0xe9),
+            highlight: batatui.Color.Rgb(0x43, 0x4c, 0x5e),
+            ok: batatui.Color.Rgb(0xa3, 0xbe, 0x8c),
+            warn: batatui.Color.Rgb(0xeb, 0xcb, 0x8b),
+            danger: batatui.Color.Rgb(0xbf, 0x61, 0x6a),
+            special: batatui.Color.Rgb(0xb4, 0x8e, 0xad),
+        },
+        Theme {
+            name: "Nothing-Dark".clone(),
+            bg: batatui.Color.Rgb(0x05, 0x05, 0x05),
+            panel: batatui.Color.Rgb(0x11, 0x11, 0x11),
+            title: batatui.Color.Rgb(0xe8, 0xe8, 0xe8),
+            accent: batatui.Color.Rgb(0xff, 0xff, 0xff),
+            muted: batatui.Color.Rgb(0x6a, 0x6a, 0x6a),
+            text: batatui.Color.Rgb(0xe8, 0xe8, 0xe8),
+            highlight: batatui.Color.Rgb(0x22, 0x22, 0x22),
+            ok: batatui.Color.Rgb(0x00, 0xff, 0x00),
+            warn: batatui.Color.Rgb(0xff, 0xff, 0xff),
+            danger: batatui.Color.Rgb(0xff, 0x33, 0x33),
+            special: batatui.Color.Rgb(0x88, 0x88, 0x88),
+        },
+        Theme {
+            name: "Retro Terminal".clone(),
+            bg: batatui.Color.Rgb(0x00, 0x00, 0x00),
+            panel: batatui.Color.Rgb(0x0a, 0x0a, 0x0a),
+            title: batatui.Color.Rgb(0x33, 0xff, 0x33),
+            accent: batatui.Color.Rgb(0x00, 0xff, 0x00),
+            muted: batatui.Color.Rgb(0x00, 0xaa, 0x00),
+            text: batatui.Color.Rgb(0x00, 0xcc, 0x00),
+            highlight: batatui.Color.Rgb(0x00, 0x33, 0x00),
+            ok: batatui.Color.Rgb(0x00, 0xff, 0x00),
+            warn: batatui.Color.Rgb(0xff, 0xff, 0x00),
+            danger: batatui.Color.Rgb(0xff, 0x00, 0x00),
+            special: batatui.Color.Rgb(0x00, 0xff, 0xff),
+        },
+    ].to_vec()
+}
+
+/// Case-insensitive lookup of a built-in theme by name; `.None` when unknown.
+pub fn theme_by_name(name: str) -> Option<Theme> {
+    let needle = std.text.ascii_lower_str(name)
+    let themes = builtin_themes()
+    for theme in move themes {
+        if std.text.ascii_lower_str(theme.name) == needle {
+            return .Some(theme)
+        }
+    }
+    .None
+}
+
+/// The theme used when no config file exists or the persisted name is unknown.
+pub fn default_theme() -> Theme {
+    let themes = builtin_themes()
+    themes[0].clone()
+}
+
+// ============================================================================
+// Config file: one persisted key, `theme`, in
+// $XDG_CONFIG_HOME/bloodhound/config.toml (or $HOME/.config/bloodhound/...).
+// The file is JSON regardless of the .toml extension so the same parser reads
+// and writes it; the single key keeps both customization interfaces in sync.
+// ============================================================================
+
+/// The config file path, or "" when neither env var is set (caller falls back
+/// to the default theme).
+pub fn config_path() -> str needs { std.sys.Env } {
+    let base: str = ""
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) && xdg.len() > 0u64 {
+        base = xdg
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) && home.len() > 0u64 {
+        base = "${home}/.config"
+    } else {
+        return ""
+    }
+    "${base}/bloodhound/config.toml"
+}
+
+/// The persisted theme: reads the config file and resolves its `theme` key to
+/// a built-in. Any problem (missing file, garbage, unknown name) yields the
+/// default theme — a broken config must never keep the app from starting.
+pub fn load_theme_path() -> Theme needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    if path.len() == 0u64 {
+        return default_theme()
+    }
+    let text = std.sys.Fs.read_text(path) ?? return default_theme()
+    let name = parse_theme_json(text) ?? return default_theme()
+    theme_by_name(name) ?? default_theme()
+}
+
+/// Writes `{"theme": "<name>"}` to the config file, creating the directory.
+/// Returns false when the path cannot be resolved or the write fails.
+pub fn save_theme_path(theme_name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    if path.len() == 0u64 {
+        return false
+    }
+    let dir = std.path.parent(path) ?? return false
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let wrote = try { std.sys.write_text(path, theme_json(theme_name))?; true } catch { std.sys.IoError { .. } => false }
+    wrote
+}
+
+/// Serializes the single persisted key.
+pub fn theme_json(theme_name: str) -> str {
+    "{\"theme\": \"${theme_name}\"}"
+}
+
+/// Reads the `theme` key from a config file's text. Returns `.None` for
+/// missing keys, non-string values, or unparseable content.
+pub fn parse_theme_json(text: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let field = cursor.field("theme") catch { std.json.Bad { .. } => return .None }
+    let name = field.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(name)
+}
